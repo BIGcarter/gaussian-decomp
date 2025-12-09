@@ -145,16 +145,16 @@ if __name__ == "__main__":
     }
 
     spectra, param = generate_stage1_dataset(
-        num_sample=5000,
+        num_sample=1,
         n_chan=512,
         k_max=6,
-        seed=42,
+        seed=121119,
         data_config = config_stage1,
     )
-    np.savez("./sim_data/stage1_dataset_testing_5k.npz", spectra=spectra, **param)
+    np.savez("./sim_data/stage1_dataset_1sample_5c.npz", spectra=spectra, **param)
 
 
-    data = np.load("./sim_data/stage1_dataset_testing_5k.npz")
+    data = np.load("./sim_data/stage1_dataset_1sample_5c.npz")
     spectra = data["spectra"]
     param = {k: data[k] for k in data.files if k != "spectra"}
 
@@ -210,9 +210,9 @@ if __name__ == "__main__":
     axes[1, 2].set_ylabel('Frequency')
 
     plt.tight_layout(rect=[0, 0.03, 1, 0.95])
-    plt.savefig("./sim_data/stage1_data_example/parameter_distributions_testing.png")
+    # plt.savefig("./sim_data/stage1_data_example/parameter_distributions_testing.png")
 
-    pick = 10
+    pick = 1
     for i in range(pick):
         idx = np.random.randint(0, spectra.shape[0])
         y = spectra[idx]
@@ -239,6 +239,6 @@ if __name__ == "__main__":
         plt.ylabel("Intensity")
         plt.legend()
         # plt.show()
-        plt.savefig(f"./sim_data/stage1_data_example/show_noisy_spectrum_testing_{i}.png")
+        plt.savefig(f"./sim_data/stage1_data_example/show_noisy_spectrum_testing.png")
 
 

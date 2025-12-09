@@ -1,104 +1,544 @@
-from sqlite3 import paramstyle
 import torch 
+import math
 import torch.nn as nn 
 import torch.nn.functional as F
+from typing import Optional, List
 from attn import ChannelSpectralAttentionBlock
+import copy
+import argparse
 
-class ConvBlock1D(nn.Module):
-    def __init__(self, in_chs: int, out_chs: int, kernel_size: int = 3, 
-                 reduction: int = 16, spectral_kernel_size: int = 7,
-                 use_attn: bool | str = False):
+class ResidualBlock1D(nn.Module):
+    ## residual block : conv - bn - act - conv - bn - (attn) - shortcut - act
+    def __init__(
+        self, 
+        in_channels: int,
+        out_channels: int,
+        stride: int = 1,
+        use_bn: bool = True,
+        use_attn: str = None,
+        reduction: int = 16,
+        spectral_kernel_size: int = 7,
+        ):
         super().__init__()
-        padding = kernel_size // 2
-        self.conv = nn.Conv1d(in_chs, out_chs, kernel_size, padding = padding, bias=False)
-        self.norm = nn.BatchNorm1d(out_chs)
-        self.act = nn.ReLU(inplace=True)
+        self.expansion = 1
+        bias = not use_bn
+
+        self.conv1 = nn.Conv1d(
+            in_channels,
+            out_channels,
+            kernel_size=3,
+            padding=1,
+            stride=stride,
+            bias=bias,
+        )
+        self.bn1 = nn.BatchNorm1d(out_channels) if use_bn else nn.Identity()
+        self.act1 = nn.ReLU(inplace=True)
+
+        self.conv2 = nn.Conv1d(
+            out_channels,
+            out_channels * self.expansion,
+            kernel_size=3,
+            padding=1,
+            stride=1,
+            bias=bias,
+        )
+        self.bn2 = nn.BatchNorm1d(out_channels * self.expansion) if use_bn else nn.Identity()
+        self.act2 = nn.ReLU(inplace=True)
+
         self.attn = None
         if use_attn:
-            assert use_attn in ['both', 'channel', 'spectral'], "use_attn must be 'both', 'channel' or 'spectral'"
-            self.attn = ChannelSpectralAttentionBlock(out_chs, reductionL=reduction, spectral_kernel_size=spectral_kernel_size, mode = use_attn)
+            if use_attn == 'channel':
+                self.attn = ChannelAttention(out_channels * self.expansion, reduction=reduction)
+            elif use_attn == 'spectral':
+                self.attn = SpectralAttention(out_channels * self.expansion, kernel_size=spectral_kernel_size)
+            elif use_attn == 'both':
+                self.attn = ChannelSpectralAttentionBlock(out_channels * self.expansion, reduction=reduction, spectral_kernel_size=spectral_kernel_size)
+            else:
+                raise ValueError(f"Unknown attention type: {use_attn}")
 
-        # Projection Residual 
-        if in_chs != out_chs:
-            self.shortcut = nn.Conv1d(in_chs, out_chs, kernel_size=1, bias=False)
+        if stride != 1 or in_channels != out_channels * self.expansion:
+            self.shortcut = nn.Sequential(
+                nn.Conv1d(
+                    in_channels,
+                    out_channels * self.expansion,
+                    kernel_size=1,
+                    stride=stride,
+                    bias=bias,
+                ),
+                nn.BatchNorm1d(out_channels * self.expansion) if use_bn else nn.Identity(),
+            )
         else:
             self.shortcut = nn.Identity()
+        
+    def forward(self, x):
+        identity = x
+        out = self.conv1(x)
+        out = self.bn1(out)
+        out = self.act1(out)
+
+        out = self.conv2(out)
+        out = self.bn2(out)
+        
+        if self.attn:
+            out = self.attn(out)
+        
+        identity = self.shortcut(identity)
+        out = out + identity
+
+        out = self.act2(out)
+        return out 
+
+# class PositionalEncoding1D(nn.Module):
+#     def __init__(self, d_model, max_len = 1024):
+#         super().__init__()
+#         pe = torch.zeros(max_len, d_model) # (L, d_model)
+#         position = torch.arange(0, max_len, dtype=torch.float32).unsqueeze(1)
+#         div_term = torch.exp(
+#             torch.arange(0, d_model, 2, dtype=torch.float32) * (-math.log(10000) / d_model)   # exp(2i/d*(-log(10000)))=1/(10000^(2i/d))
+#         )
+#         pe[:, 0::2] = torch.sin(position * div_term)
+#         pe[:, 1::2] = torch.cos(position * div_term)
+#         self.register_buffer('pe', pe)  # untrainable parameter
     
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        identity = self.shortcut(x)
-        x = self.conv(x)
-        x = self.norm(x)
-        x = self.act(x)
-        if self.attn is not None:
-            x = self.attn(x)
-        return self.act(x + identity)
- 
+#     def forward(self, x):
+#         L, _, D = x.shape   # order in [L, B, D]
+#         return x + self.pe[:L, :D].unsqueeze(1)  # L, 1, D
 
-class GaussianHead(nn.Module):
-    def __init__(self, in_chs: int, k_max: int, hidden_mul: int = 2, dropout: float = 0.0):
+class PositionEmbedding1D(nn.Module):
+    def __init__(self, d_model:int = 128, temperature = 10000):
         super().__init__()
-        self.k_max = k_max
-        self.hidden = in_chs * hidden_mul
-        self.avg_pool = nn.AdaptiveAvgPool1d(1)
-        self.mlp = nn.Sequential(
-            nn.Linear(in_chs, self.hidden, bias = False),
-            nn.ReLU(inplace=True),
-            nn.Dropout(dropout) if dropout > 0.0 else nn.Identity(),
-            nn.Linear(self.hidden, k_max * 4)
-        )
+        self.d_model = d_model
+        self.temperature = temperature
+    
+    def forward(self, B: int, L: int, device = None):
+        positions = torch.arange(0, L, dtype=torch.float32, device=device).unsqueeze(1) # L, 1
+        dim_term = torch.arange(0, self.d_model, 2, dtype=torch.float32, device=device) # 2i
+        dim_term = self.temperature ** (dim_term / self.d_model) # 10000^(2i/d) 
+        angles = positions / dim_term # L, d_model
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        b, c, l = x.shape
-        feat = self.avg_pool(x).squeeze(-1) # (B, C)
-        raw = self.mlp(feat) # (B, K*4)
-        raw = raw.view(b, self.k_max, 4) # (B, K, 4)
-        p_raw, A_raw, mu_raw, sigma_raw = raw.unbind(dim = -1) # (B, K)
-        p = F.sigmoid(p_raw)
-        A = F.softplus(A_raw)
-        mu = F.sigmoid(mu_raw)
-        sigma = F.softplus(sigma_raw) + 1e-4
-
-        return p, A, mu, sigma
+        pe = torch.zeros((L, self.d_model), device=device) # L, d_model
+        pe[:, 0::2] = angles.sin()
+        pe[:, 1::2] = angles.cos()
+        pe = pe.unsqueeze(1).repeat(1, B, 1)  # L, B, d_model
+        return pe.permute(1, 2, 0) # B, C, L
 
 
-class GaussianSpliter1D(nn.Module):
-    def __init__(self, in_chs: int = 1, k_max: int = 6):
+
+
+class MLP(nn.Module):
+    def __init__(self, input_dim: int, hidden_dim: int, output_dim: int, num_layers: int = 2):
         super().__init__()
-        self.k_max = k_max
-        # stem 1 -> 32
-        self.stem = nn.Sequential(
-            nn.Conv1d(in_chs, 16, kernel_size=1, bias=False),
-            nn.BatchNorm1d(16),
-            nn.ReLU(inplace=True),
-            nn.Conv1d(16, 32, kernel_size=1, bias=False),
+        layers = []
+        dim_in = input_dim
+        for _ in range(num_layers):
+            layers.append(nn.Linear(dim_in, hidden_dim))   
+            layers.append(nn.ReLU(inplace=True))
+            dim_in = hidden_dim
+        layers.append(nn.Linear(dim_in, output_dim))     # input_dim -> hidden_dim -> hidden_dim -> output_dim
+        self.mlp = nn.Sequential(*layers)
+    
+    def forward(self, x):
+        return self.mlp(x)
+
+
+class GaussianDETR1D(nn.Module):
+    def __init__(
+        self,
+        d_model: int = 128,
+        nhead: int = 4,
+        num_encoder_layers: int = 4,
+        num_decoder_layers: int = 4,
+        dim_feedforward: int = 256,
+        K_max: int = 6,
+        max_len: int = 1024,
+    ):
+        super().__init__()
+        self.K_max = K_max
+        self.d_model = d_model
+
+        # stem
+        self.stem = nn.Sequential(      
+            nn.Conv1d(1, 32, kernel_size = 7, stride = 1, padding = 3, bias = False),  # 1xL -> 32xL
             nn.BatchNorm1d(32),
             nn.ReLU(inplace=True),
         )
 
-        # Blocks
-        self.block1 = ConvBlock1D(32, 64, kernel_size=3, use_attn=False)
-        self.block2 = ConvBlock1D(64, 64, kernel_size=3, use_attn=False)
-        self.block3 = ConvBlock1D(64, 128, kernel_size=3, use_attn='both')
-        self.block4 = ConvBlock1D(128, 128, kernel_size=3, use_attn=False)
-        self.block5 = ConvBlock1D(128, 128, kernel_size=3, use_attn='both', reduction=16, spectral_kernel_size=7)
-        self.head = GaussianHead(128, k_max=k_max)
+        # stage 1: no downsampling, 32xL -> 64xL
+        self.stage1 = nn.Sequential(
+            ResidualBlock1D(32, 64, stride = 1, use_bn = True, use_attn=None),
+            ResidualBlock1D(64, 64, stride = 1, use_bn = True, use_attn=None),
+            ResidualBlock1D(64, 64, stride = 1, use_bn = True, use_attn=None),
+        )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = self.stem(x)
-        x = self.block1(x)
-        x = self.block2(x)
-        x = self.block3(x)
-        x = self.block4(x)
-        x = self.block5(x)
-        params = self.head(x)
-        return params
+        # downsampling1: 64xL -> 128xL/2
+        self.down1 = nn.Sequential(
+            nn.Conv1d(64, 128, kernel_size = 3, stride = 2, padding = 1, bias = False),
+            nn.BatchNorm1d(128),
+            nn.ReLU(inplace=True),
+        )
+
+        # stage 2: no downsampling, 128xL/2 -> 128xL/2
+        self.stage2 = nn.Sequential(
+            ResidualBlock1D(128, 128, stride = 1, use_bn = True, use_attn=None),
+            ResidualBlock1D(128, 128, stride = 1, use_bn = True, use_attn=None),
+            ResidualBlock1D(128, 128, stride = 1, use_bn = True, use_attn=None),
+        )
+
+        # downsampling2: 128*L/2 -> 128*L/4
+        self.down2 = nn.Sequential(
+            nn.Conv1d(128, 128, kernel_size = 3, stride = 2, padding = 1, bias = False),
+            nn.BatchNorm1d(128),
+            nn.ReLU(inplace=True),
+        )
+
+        # stage 3: no downsampling, 128*L/4 -> 128*L/4
+        self.stage3 = nn.Sequential(
+            ResidualBlock1D(128, 128, stride = 1, use_bn = True, use_attn=None),
+            ResidualBlock1D(128, 128, stride = 1, use_bn = True, use_attn=None),
+            ResidualBlock1D(128, 128, stride = 1, use_bn = True, use_attn=None),
+        )
+
+        # positional embedding
+        # self.pos_encoder = PositionalEncoding1D(d_model, max_len) #
+        self.pos_embed = PositionEmbedding1D(d_model)
+        
+        # transformer  
+
+        args = argparse.Namespace(
+            d_model = d_model,
+            nhead = nhead,
+            num_encoder_layers = num_encoder_layers,
+            num_decoder_layers = num_decoder_layers,
+            dim_feedforward = dim_feedforward,
+            dropout = 0.1,
+            normalize_before = False,
+            return_intermediate_dec = False,
+        )
+        self.transformer = build_transformer(args)
+
+        self.query_embed = nn.Embedding(K_max, d_model) # learnable query
+
+        # heads
+        self.class_head = MLP(d_model, d_model, 2, num_layers=2)  # (L, B, D) -> (L, B, 2) , peak or no-object
+        self.param_head = MLP(d_model, d_model, 3, num_layers=2)  # (L, B, D) -> (L, B, 3) , (A, mu, sigma)
+    
+    def backbone(self, x):
+        x = self.stem(x)    # 1xL -> 32xL
+        x = self.stage1(x)  # 32xL -> 64xL
+        x = self.down1(x)   # 64xL -> 128xL/2
+        x = self.stage2(x)  # 128xL/2 -> 128xL/2
+        x = self.down2(x)   # 128xL/2 -> 128xL/4
+        x = self.stage3(x)  # 128xL/4 -> 128xL/4
+        return x
+    
+    def forward(self, x):
+        # B, C, L = x.shape
+        feat = self.backbone(x)
+        B, C_enc, L_enc = feat.shape
+
+        # for future improvement: add mask for padding
+        mask = None
+
+        pos_embed = self.pos_embed(B, L_enc, device=feat.device) 
+        query_embed = self.query_embed.weight
+
+        hs, memory = self.transformer(feat, mask, query_embed, pos_embed)
+        hs = hs[0]
+
+        # heads 
+        logits = self.class_head(hs) # B x K_max x 2
+        raw_params = self.param_head(hs) # B x K_max x 3
+
+        a_raw, mu_raw, sigma_raw = raw_params.unbind(dim = -1)
+        A = F.softplus(a_raw)
+        mu = F.sigmoid(mu_raw)
+        sigma = F.softplus(sigma_raw) + 1e-4
+        
+        return {
+            "pred_logits": logits,
+            "pred_param": {"A": A, "mu": mu, "sigma": sigma},
+        }
+
+
+
+class TransformerEncoderLayer(nn.Module):
+    def __init__(self, d_model, nhead, dim_feedforward, dropout = 0.1, activation = 'relu', normalize_before = False):
+        super().__init__()
+        self.self_attn = nn.MultiheadAttention(d_model, nhead, dropout=dropout)
+        # feedforward
+        self.linear1 = nn.Linear(d_model, dim_feedforward)
+        self.dropout = nn.Dropout(dropout)
+        self.linear2 = nn.Linear(dim_feedforward, d_model)
+
+        self.norm1 = nn.LayerNorm(d_model)
+        self.norm2 = nn.LayerNorm(d_model)
+        self.dropout1 = nn.Dropout(dropout)
+        self.dropout2 = nn.Dropout(dropout)
+
+        self.activation = _get_activation_fn(activation)
+        self.normalize_before = normalize_before
+
+    def with_pos_embed(self, x, pos):
+        return x if pos is None else x + pos
+    
+    def forward_pre(
+        self, 
+        src, 
+        src_mask: Optional[torch.Tensor] = None, 
+        src_key_padding_mask: Optional[torch.Tensor] = None,
+         pos: Optional[torch.Tensor] = None,
+    ):
+        src2 = self.norm1(src)
+        q = k = self.with_pos_embed(src2, pos)
+        src = self.self_attn(q, k, value = src2, attn_mask = src_mask, key_padding_mask = src_key_padding_mask)[0]
+        src = src2 + self.dropout1(src2)
+
+        src2 = self.norm2(src)
+        src = self.linear2(self.dropout(self.activation(self.linear1(src2))))
+        src = src2 + self.dropout2(src)
+        return src
+    
+    def forward_post(
+        self,
+        src,
+        src_mask: Optional[torch.Tensor] = None, 
+        src_key_padding_mask: Optional[torch.Tensor] = None,
+        pos: Optional[torch.Tensor] = None,
+    ):
+        q = k = self.with_pos_embed(src, pos)
+        src = self.self_attn(q, k, value = src, attn_mask = src_mask, key_padding_mask = src_key_padding_mask)[0]
+        src = src + self.dropout1(src)
+        src = self.norm1(src)
+
+        src2 = self.linear2(self.dropout(self.activation(self.linear1(src))))
+        src = src2 + self.dropout2(src)
+        src = self.norm2(src)
+        return src
+
+    def forward(self, src, src_mask, src_key_padding_mask, pos):
+        if self.normalize_before:
+            return self.forward_pre(src, src_mask, src_key_padding_mask, pos)
+        else:
+            return self.forward_post(src, src_mask, src_key_padding_mask, pos)
+
+class TransformerDecoderLayer(nn.Module):
+    def __init__(self, d_model, nhead, dim_feedforward, dropout = 0.1, activation = "relu", normalize_before = False):
+        super().__init__()
+        self.self_attn = nn.MultiheadAttention(d_model, nhead, dropout=dropout)
+        self.multihead_attn = nn.MultiheadAttention(d_model, nhead, dropout=dropout)
+
+        self.linear1 = nn.Linear(d_model, dim_feedforward)
+        self.dropout = nn.Dropout(dropout)
+        self.linear2 = nn.Linear(dim_feedforward, d_model)
+        self.norm1 = nn.LayerNorm(d_model)
+        self.norm2 = nn.LayerNorm(d_model)
+        self.norm3 = nn.LayerNorm(d_model)
+        self.dropout1 = nn.Dropout(dropout)
+        self.dropout2 = nn.Dropout(dropout)
+        self.dropout3 = nn.Dropout(dropout)
+
+        self.activation = _get_activation_fn(activation)
+        self.normalize_before = normalize_before
+
+    def with_pos_embed(self, x, pos: Optional[torch.Tensor]):
+        return x if pos is None else x + pos
+
+    def forward_pre(
+        self, tgt, memory,
+        tgt_mask: Optional[torch.Tensor] = None, memory_mask: Optional[torch.Tensor] = None,
+        tgt_key_padding_mask: Optional[torch.Tensor] = None, memory_key_padding_mask: Optional[torch.Tensor] = None,
+        pos: Optional[torch.Tensor] = None, query_pos: Optional[torch.Tensor] = None,
+    ):
+        tgt2 = self.norm1(tgt)
+        q = k = self.with_pos_embed(tgt2, query_pos)
+        tgt2 = self.self_attn(q, k, value = tgt2, attn_mask = tgt_mask, key_padding_mask = tgt_key_padding_mask)[0]
+        tgt = tgt + self.dropout1(tgt2)
+
+        tgt2 = self.norm2(tgt)
+        tgt2 = self.multihead_attn(
+            query = self.with_pos_embed(tgt2, query_pos),
+            key = self.with_pos_embed(memory, pos),
+            value = memory,
+            attn_mask = memory_mask,
+            key_padding_mask = memory_key_padding_mask)[0]
+        tgt = tgt + self.dropout2(tgt2)
+
+        tgt2 = self.norm3(tgt)
+        tgt2 = self.linear2(self.dropout(self.activation(self.linear1(tgt2))))
+        tgt = tgt + self.dropout3(tgt2)
+
+        return tgt
+
+    def forward_post(
+        self, tgt, memory,
+        tgt_mask: Optional[torch.Tensor] = None, memory_mask: Optional[torch.Tensor] = None,
+        tgt_key_padding_mask: Optional[torch.Tensor] = None, memory_key_padding_mask: Optional[torch.Tensor] = None,
+        pos: Optional[torch.Tensor] = None, query_pos: Optional[torch.Tensor] = None,
+    ):
+        q = k = self.with_pos_embed(tgt, query_pos)
+        tgt2 = self.self_attn(q, k, value = tgt, attn_mask = tgt_mask, key_padding_mask = tgt_key_padding_mask)[0]
+        tgt = tgt + self.dropout1(tgt2)
+        tgt = self.norm1(tgt)
+
+        tgt2 = self.multihead_attn(
+            query = self.with_pos_embed(tgt, query_pos),
+            key = self.with_pos_embed(memory, pos),
+            value = memory,
+            attn_mask = memory_mask,
+            key_padding_mask = memory_key_padding_mask)[0]
+        tgt = tgt + self.dropout2(tgt2)
+        tgt = self.norm2(tgt)
+
+        tgt2 = self.linear2(self.dropout(self.activation(self.linear1(tgt))))
+        tgt = tgt + self.dropout3(tgt2)
+        tgt = self.norm3(tgt)
+
+        return tgt
+
+    def forward(self, tgt, memory,
+                tgt_mask: Optional[torch.Tensor] = None, memory_mask: Optional[torch.Tensor] = None,
+                tgt_key_padding_mask: Optional[torch.Tensor] = None, memory_key_padding_mask: Optional[torch.Tensor] = None,
+                pos: Optional[torch.Tensor] = None, query_pos: Optional[torch.Tensor] = None,
+    ):
+        if self.normalize_before:
+            return self.forward_pre(tgt, memory, 
+                                    tgt_mask, memory_mask, 
+                                    tgt_key_padding_mask, memory_key_padding_mask, 
+                                    pos, query_pos)
+        else:
+            return self.forward_post(tgt, memory, 
+                                     tgt_mask, memory_mask, 
+                                     tgt_key_padding_mask, memory_key_padding_mask, 
+                                     pos, query_pos)
+
+def _get_clone(module, N):
+    return nn.ModuleList([copy.deepcopy(module) for i in range(N)])
+
+class TransformerEncoder(nn.Module):
+    def __init__(self, encoder_layer, num_layers, norm = None):
+        super().__init__()
+        self.layers = _get_clone(encoder_layer, num_layers)
+        self.num_layers = num_layers
+        self.norm = norm
+    
+    def forward(self, 
+                src, src_mask: Optional[torch.Tensor] = None,
+                src_key_padding_mask: Optional[torch.Tensor] = None,
+                pos: Optional[torch.Tensor] = None):
+        output = src
+        for layer in self.layers:
+            output = layer(output, src_mask, src_key_padding_mask, pos)
+        if self.norm is not None:
+            output = self.norm(output)
+
+        return output
+
+class TransformerDecoder(nn.Module):
+    def __init__(self, decoder_layer, num_layers, norm = None, return_intermediate = False):
+        super().__init__()
+        self.layers = _get_clone(decoder_layer, num_layers)
+        self.num_layers = num_layers
+        self.norm = norm
+        self.return_intermediate = return_intermediate
+
+    def forward(self, tgt, memory, 
+                tgt_mask: Optional[torch.Tensor] = None, memory_mask: Optional[torch.Tensor] = None,
+                tgt_key_padding_mask: Optional[torch.Tensor] = None, memory_key_padding_mask: Optional[torch.Tensor] = None,
+                pos: Optional[torch.Tensor] = None, query_pos: Optional[torch.Tensor] = None,):
+        output = tgt
+        intermediate = []
+        for layer in self.layers:
+            output = layer(output, memory, 
+                           tgt_mask, memory_mask, 
+                           tgt_key_padding_mask, memory_key_padding_mask, 
+                           pos, query_pos)
+            if self.return_intermediate:
+                intermediate.append(self.norm(output))
+
+        if self.norm is not None:
+            output = self.norm(output)
+            if self.return_intermediate:
+                intermediate.pop()
+                intermediate.append(output)
+        if self.return_intermediate:
+            return torch.stack(intermediate) 
+
+        return output.unsqueeze(0)
+
+class DETRTransformer(nn.Module):
+    def __init__(
+        self,
+        d_model: int = 128,
+        nhead: int = 4,
+        num_encoder_layers: int = 4, 
+        num_decoder_layers: int = 4,
+        dim_feedforward: int = 256,
+        dropout: float = 0.1,
+        activation: str = "relu",
+        normalize_before: bool = False,
+        return_intermediate_dec: bool = False,
+    ):
+        super().__init__()
+
+        encoder_layer = TransformerEncoderLayer(d_model, nhead, dim_feedforward, dropout, activation, normalize_before)
+        encoder_norm = nn.LayerNorm(d_model) if normalize_before else None
+        self.encoder = TransformerEncoder(encoder_layer, num_encoder_layers, encoder_norm)
+
+        decoder_layer = TransformerDecoderLayer(d_model, nhead, dim_feedforward, dropout, activation, normalize_before)
+        decoder_norm = nn.LayerNorm(d_model) 
+        self.decoder = TransformerDecoder(decoder_layer, num_decoder_layers, decoder_norm, return_intermediate_dec)
+
+        self._reset_parameters()
+
+        self.d_model = d_model
+        self.nhead = nhead
+    
+    def _reset_parameters(self):
+        for p in self.parameters():
+            if p.dim() > 1:
+                nn.init.xavier_uniform_(p)
+    
+    def forward(self, src, mask, query_embed, pos_embed):
+        B, C, L = src.shape
+        src = src.permute(2, 0, 1)  # L, B, C
+        pos_embed = pos_embed.permute(2, 0, 1)  # L, B, C
+        query_embed = query_embed.unsqueeze(1).repeat(1, B, 1) # K_max, B, d_model
+        
+        tgt = torch.zeros_like(query_embed)
+        memory = self.encoder(src, pos=pos_embed)
+        hs = self.decoder(tgt, memory, memory_key_padding_mask=mask, pos=pos_embed, query_pos=query_embed)  # L, B, C
+        return hs.transpose(1, 2), memory.permute(1, 2, 0)  # B, C, L
+
+
+
+def _get_activation_fn(activation):
+    if activation == "relu":
+        return F.relu
+    elif activation == "gelu":
+        return F.gelu
+    raise RuntimeError("activation should be relu/gelu, not {}".format(activation))
+
+
+
+def build_transformer(args):
+    return DETRTransformer(
+        d_model = args.d_model,
+        nhead = args.nhead,
+        num_encoder_layers = args.num_encoder_layers,
+        num_decoder_layers = args.num_decoder_layers,
+        dim_feedforward = args.dim_feedforward,
+        dropout = args.dropout,
+        normalize_before = args.normalize_before,
+        return_intermediate_dec = args.return_intermediate_dec,
+    )
+
 
 
 if __name__ == '__main__':
     b, l, k_max = 1, 512, 6
-    model = GaussianSpliter1D(in_chs=1, k_max=k_max)
+    model = GaussianDETR1D(K_max=k_max, max_len=l)
     x = torch.randn(b, 1, l)
-    params = model(x)
-    p, A, mu, sigma = params
-    print(p.shape, A.shape, mu.shape, sigma.shape)
+    out = model(x)
+    print("Logits shape:", out["pred_logits"].shape)
+    print("Params shape (A, mu, sigma):", out["pred_param"]["A"].shape, out["pred_param"]["mu"].shape, out["pred_param"]["sigma"].shape)
 

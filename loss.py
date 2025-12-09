@@ -177,9 +177,9 @@ def hungarian_match(
         mu_gt: torch.Tensor,       # (k_max,)
         sigma_gt: torch.Tensor,    # (k_max,)
         p_gt: torch.Tensor,        # (k_max,), 0/1
-        w_A: float = 1.0,
-        w_mu: float = 1.0,
-        w_sigma: float = 1.0,
+        hg_A: float = 1.0,
+        hg_mu: float = 1.0,
+        hg_sigma: float = 1.0,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     device = A_pred.device
     true_mask = p_gt > 0.5
@@ -200,7 +200,7 @@ def hungarian_match(
     cost_A = torch.abs(Ap - At) 
     cost_mu = torch.abs(mu_p - mu_t) 
     cost_sigma = torch.abs(sigma_p - sigma_t) 
-    cost = cost_A * w_A + cost_mu * w_mu + cost_sigma * w_sigma
+    cost = cost_A * hg_A + cost_mu * hg_mu + cost_sigma * hg_sigma
     cost_np = cost.detach().cpu().numpy()
     row_id, col_id = linear_sum_assignment(cost_np)
 
@@ -229,9 +229,6 @@ def mse_loss(
     if use_p:
         y_pred = gaussian_reconstruct_batch(A_pred, mu_pred, sigma_pred, x_grid, p=p_pred)
     else:
-        # This branch seems incorrect or incomplete in the original code ("gaussian" undefined, matrix mult?)
-        # Assuming gaussian_reconstruct_batch is the intended way for now, or fixing the call.
-        # For safety, let's stick to gaussian_reconstruct_batch which handles batching correctly.
         y_pred = gaussian_reconstruct_batch(A_pred, mu_pred, sigma_pred, x_grid, p=None)
 
     mse = F.mse_loss(y_pred, y_true)
@@ -264,9 +261,9 @@ def loss_mse_hungarian_bce(
 
     if hungarian_dict is None:
         hungarian_dict = {
-            "w_A": 1,
-            "w_mu": 1,
-            "w_sigma": 1,
+            "hg_A": 1.0,
+            "hg_mu": 1.0,
+            "hg_sigma": 1.0,
         }
     
     p_pred = preds["p"]
@@ -325,17 +322,33 @@ def loss_mse_hungarian_bce(
                        param_loss_dict["w_mu"] * total_loss_mu + \
                        param_loss_dict["w_sigma"] * total_loss_sigma
 
-    loss_mse, y_pred = mse_loss(pred=preds, target={"y": y_true}, x_grid=x_grid, use_p=True)
+    loss_mse, y_pred = mse_loss(pred=preds, target={"y": y_true}, x_grid=x_grid, use_p=False)
+
+    weight_chi2 = weight_dict["weight_chi2"]
+    weight_paramloss = weight_dict["weight_paramloss"]
+    weight_bce = weight_dict["weight_bce"]
+
+    dyn_weight = False
+    if dyn_weight:
+        w_chi2 = 1.0/loss_mse
+        w_param = 1.0/total_loss_param
+        w_bce = 1.0/total_loss_p
+
+        w = w_chi2 + w_param + w_bce
+
+        weight_chi2 = w_chi2/w
+        weight_paramloss = w_param/w
+        weight_bce = w_bce/w
     
-    loss_total = weight_dict["weight_chi2"] * loss_mse + \
-                 weight_dict["weight_paramloss"] * total_loss_param + \
-                 weight_dict["weight_bce"] * total_loss_p
+    loss_total = weight_chi2 * loss_mse + \
+                 weight_paramloss * total_loss_param + \
+                 weight_bce * total_loss_p
 
     return {
         "loss_total": loss_total,
-        "loss_mse": loss_mse,
-        "total_loss_param": total_loss_param,
-        "total_loss_p": total_loss_p,
+        "loss_mse": loss_mse * weight_chi2,
+        "total_loss_param": total_loss_param * weight_paramloss,
+        "total_loss_p": total_loss_p * weight_bce,
         "total_loss_A": total_loss_A,
         "total_loss_mu": total_loss_mu,
         "total_loss_sigma": total_loss_sigma,

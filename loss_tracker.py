@@ -3,9 +3,7 @@ import os
 from typing import Dict, List
 import numpy as np 
 
-class LossTracker:
-    """高效的loss跟踪器，支持实时保存和增量更新"""
-    
+class LossTracker:    
     def __init__(self, save_path: str = "checkpoints/training_history.json", overwrite: bool = False):
         self.save_path = save_path
         self.train_losses: Dict[str, List[float]] = {
@@ -17,22 +15,19 @@ class LossTracker:
         self.learning_rates: List[float] = []
         self.epochs: List[int] = []
         
-        # 如果overwrite为True，则删除旧文件
         if overwrite and os.path.exists(save_path):
             os.remove(save_path)
             print(f"Removed existing log file: {save_path}")
 
-        # 如果存在历史文件，加载它
         if os.path.exists(save_path):
             self.load()
     
     def add_epoch(self, epoch: int, train_loss: Dict[str, float], test_loss: Dict[str, float], lr: float = 0.0):
-        """添加一个epoch的loss数据
-        Args:
-            epoch: epoch number
-            train_loss: dict with keys 'total', 'loss_cls', 'loss_A', 'loss_mu', 'loss_sigma'
-            test_loss: dict with keys 'total', 'loss_cls', 'loss_A', 'loss_mu', 'loss_sigma'
-            lr: current learning rate
+        """
+        epoch: epoch number
+        train_loss: dict with keys 'total', 'loss_cls', 'loss_A', 'loss_mu', 'loss_sigma'
+        test_loss: dict with keys 'total', 'loss_cls', 'loss_A', 'loss_mu', 'loss_sigma'
+        lr: current learning rate
         """
         self.epochs.append(epoch)
         self.learning_rates.append(lr)
@@ -44,7 +39,6 @@ class LossTracker:
         self.save()  # 实时保存
     
     def save(self):
-        """保存到JSON文件（增量更新）"""
         data = {
             "epochs": self.epochs,
             "train_losses": self.train_losses,
@@ -61,7 +55,6 @@ class LossTracker:
             json.dump(data, f, indent=2)
     
     def load(self):
-        """从JSON文件加载历史数据"""
         try:
             with open(self.save_path, 'r') as f:
                 data = json.load(f)
@@ -90,12 +83,10 @@ class LossTracker:
             print(f"Warning: Could not load {self.save_path}, starting fresh")
     
     def to_numpy_arrays(self):
-        """转换为numpy数组，用于绘图"""
         return {k: np.array(v) for k, v in self.train_losses.items()}, \
                {k: np.array(v) for k, v in self.test_losses.items()}
 
     def plot(self, save_plot_path: str = "loss_plot.png"):
-        """绘制Loss曲线（Total + 4 components）"""
         import matplotlib.pyplot as plt
         train_losses, test_losses = self.to_numpy_arrays()
         if len(self.epochs) == 0:

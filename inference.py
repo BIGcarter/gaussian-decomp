@@ -4,20 +4,30 @@ import matplotlib.pyplot as plt
 from pathlib import Path
 from torch.utils.data import DataLoader
 
-from model import GaussianSpliter1D
-from utils import Stage1Dataset
-from loss import gaussian_mixture_reconstruct
+from model import GaussianDETR1D
+from utils import Stage1Dataset, gaussian_profile_torch
 
 import time 
 
 
 def load_model(checkpoint_path: str, in_chs: int = 1, k_max: int = 6, device: torch.device = torch.device("cpu")):
     """Load trained model from checkpoint"""
-    model = GaussianSpliter1D(in_chs=in_chs, k_max=k_max).to(device)
+    # Note: GaussianDETR1D hardcodes in_chs=1 in its stem, so we don't pass it.
+    model = GaussianDETR1D(K_max=k_max).to(device)
     
     checkpoint = torch.load(checkpoint_path, map_location=device)
     model.load_state_dict(checkpoint["model_state_dict"])
     model.eval()
+
+    # Print model parameters and memory usage
+    total_params = sum(p.numel() for p in model.parameters())
+    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"Total parameters: {total_params:,}")
+    print(f"Trainable parameters: {trainable_params:,}")
+    
+    # Estimate model size in MB (assuming float32 = 4 bytes)
+    model_size_mb = total_params * 4 / (1024 * 1024)
+    print(f"Model size: {model_size_mb:.2f} MB")
     
     print(f"Model loaded from {checkpoint_path}")
     print(f"Trained epoch: {checkpoint.get('epoch', 'unknown')}")
@@ -126,7 +136,7 @@ def plot_decomposition_results(
 
 
 def run_inference(
-    model: GaussianSpliter1D,
+    model: GaussianDETR1D,
     test_loader: DataLoader,
     device: torch.device,
     plot_interval: int = 20,
@@ -141,7 +151,7 @@ def run_inference(
         for batch_idx, batch in enumerate(test_loader):
             # Move data to device
             spectrum = batch["spectrum"].to(device)
-            noise = batch["noise"].to(device)
+            # noise = batch["noise"].to(device) # Noise might not be needed for simple visualization/mse
             batch_size = spectrum.shape[0]
             if spectrum.dim() == 2:
                 spectrum = spectrum.unsqueeze(1)
@@ -155,29 +165,45 @@ def run_inference(
             
             # Forward pass
             outputs = model(spectrum)
-            p_pred, A_pred, mu_pred, sigma_pred = outputs
-            
+            pred_logits = outputs["pred_logits"]
+            pred_params = outputs["pred_params"]
 
+            # Calculate probabilities
+            prob = pred_logits.softmax(-1)
+            p_peak = prob[..., 1] # B, K
+
+            A_pred, mu_pred, sigma_pred = pred_params.unbind(dim=-1)
+            
+            # Reconstruction for loss/visualization
             n_chan_L = spectrum.shape[2]
-            v = torch.linspace(0.0, 1.0, n_chan_L, device=device).unsqueeze(0)
-            reconstructed = gaussian_mixture_reconstruct(
-                A_pred, mu_pred, sigma_pred, v
-            )
+            x_grid = torch.linspace(0.0, 1.0, n_chan_L, device=device).view(1, 1, -1) # 1, 1, L
             
-            # Calculate loss - reshape noise to match spectrum dimensions
-            # spectrum is [B, 1, L], need to squeeze for loss calc with reconstructed [B, L]
+            # B, K, L
+            gaussians = gaussian_profile_torch(x_grid, A_pred.unsqueeze(-1), mu_pred.unsqueeze(-1), sigma_pred.unsqueeze(-1))
+            
+            # Filter by probability for reconstruction sum? Or just sum all weighted by p?
+            # Standard DETR inference usually filters by threshold, but for reconstruction check let's sum valid ones.
+            # Here we just sum all for simplicity, or weight by p_peak? 
+            # Usually strict sum: sum(gaussians) 
+            # But let's weight by p_peak for "soft" reconstruction or just take p>0.5
+            
+            # Let's do soft reconstruction for visualization:
+            # reconstructed = (gaussians * p_peak.unsqueeze(-1)).sum(dim=1) # B, L
+            
+            # Or hard threshold 0.5:
+            mask_active = p_peak > 0.5
+            reconstructed = (gaussians * mask_active.unsqueeze(-1)).sum(dim=1)
+
+            
+            # Calculate simple MSE loss for reporting
             spectrum_squeezed = spectrum.squeeze(1)
-            
-            eps = 1e-12
-            noise_reshaped = noise.view(batch_size, 1)  # Reshape from [B] to [B, 1]
-            chi2_loss = ((spectrum_squeezed - reconstructed) ** 2 / (noise_reshaped ** 2 + eps)).mean()
-            test_losses.append(chi2_loss.item())
+            mse_loss = ((spectrum_squeezed - reconstructed) ** 2).mean()
+            test_losses.append(mse_loss.item())
             
             # Plot every plot_interval samples
             if batch_idx % plot_interval == 0:
                 # Process all samples in this batch
-                n_channels = spectrum_squeezed.shape[1]
-                x = torch.linspace(0.0, 1.0, n_channels, device=device)
+                x = torch.linspace(0.0, 1.0, n_chan_L, device=device)
                 
                 for sample_in_batch in range(batch_size):
                     sample_idx = batch_idx * test_loader.batch_size + sample_in_batch
@@ -198,127 +224,73 @@ def run_inference(
                             component = A * torch.exp(-(x - mu)**2 / (2 * sigma**2 + 1e-12))
                             gt_gaussian_components.append(component.cpu().numpy())
                     
-                    # Extract parameters for this sample
-                    A_hat = A_pred[sample_in_batch].cpu().numpy()
-                    mu_hat = mu_pred[sample_in_batch].cpu().numpy()
-                    sigma_hat = sigma_pred[sample_in_batch].cpu().numpy()
-                    p_hat = p_pred[sample_in_batch].cpu().numpy()
+                    # Extract Predicted components (only those with p > 0.5 or top K)
+                    pred_gaussian_components = []
+                    probs_sample = []
                     
-                    # Generate individual Gaussian components with probability filtering
-                    gaussian_components = []
-                    component_probs = []  # Store probabilities for reliable components
+                    p_sample = p_peak[sample_in_batch]
+                    A_sample = A_pred[sample_in_batch]
+                    mu_sample = mu_pred[sample_in_batch]
+                    sigma_sample = sigma_pred[sample_in_batch]
                     
-                    for i in range(len(A_hat)):
-                        # Use both amplitude and probability thresholds
-                        if A_hat[i] > 0.01 and p_hat[i] > 0.3:  # Reliable components only
-                            mu = mu_hat[i]
-                            sigma = sigma_hat[i]
-                            A = A_hat[i]
-                            
-                            # Gaussian formula: A * exp(-(x-mu)^2/(2*sigma^2))
-                            component = A * torch.exp(-(x - mu)**2 / (2 * sigma**2 + 1e-12))
-                            gaussian_components.append(component.cpu().numpy())
-                            component_probs.append(p_hat[i])  # Store probability
-                    
-                    # Plot results for this sample
-                    original = spectrum_squeezed[sample_in_batch].cpu().numpy()
-                    reconstructed_np = reconstructed[sample_in_batch].cpu().numpy()
-                    noise_level = noise[sample_in_batch].item()
-                    
+                    for i in range(len(p_sample)):
+                        # Visualizing all components but checking prob
+                        p_val = p_sample[i].item()
+                        if p_val > 0.3: # Visual threshold
+                            component = A_sample[i] * torch.exp(-(x - mu_sample[i])**2 / (2 * sigma_sample[i]**2 + 1e-12))
+                            pred_gaussian_components.append(component.cpu().numpy())
+                            probs_sample.append(p_val)
+
                     plot_decomposition_results(
-                        original, reconstructed_np, gaussian_components, gt_gaussian_components,
-                        noise_level, sample_idx, component_probs, save_dir
+                        original_spectrum=spectrum_squeezed[sample_in_batch].cpu().numpy(),
+                        reconstructed_spectrum=reconstructed[sample_in_batch].cpu().numpy(),
+                        gaussian_components=np.array(pred_gaussian_components) if pred_gaussian_components else np.zeros((0, n_chan_L)),
+                        gt_gaussian_components=np.array(gt_gaussian_components),
+                        noise_level=0.0, # Placeholder
+                        sample_idx=sample_idx,
+                        component_probabilities=np.array(probs_sample),
+                        save_dir=save_dir
                     )
-    
-    avg_test_loss = np.mean(test_losses)
-    print(f"\nAverage test loss: {avg_test_loss:.4f}")
-    print(f"Total samples processed: {len(test_loader.dataset)}")
-    print(f"Visualizations saved to: {save_dir}/")
-    
-    return avg_test_loss
-
-
-def main():
-    # Configuration
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Using device: {device}")
-    show_info = False
-    
-    # 详细的GPU使用状态检查
-    if show_info:
-        if torch.cuda.is_available():
-            print(f"\n=== GPU 使用状态检查 ===")
-            print(f"CUDA 可用: {torch.cuda.is_available()}")
-            print(f"CUDA 版本: {torch.version.cuda}")
-            print(f"PyTorch CUDA 版本: {torch.backends.cudnn.version()}")
-            print(f"GPU 数量: {torch.cuda.device_count()}")
             
-            for i in range(torch.cuda.device_count()):
-                print(f"\nGPU {i}:")
-                print(f"  名称: {torch.cuda.get_device_name(i)}")
-                print(f"  内存总量: {torch.cuda.get_device_properties(i).total_memory / 1024**3:.1f} GB")
-                print(f"  已用内存: {torch.cuda.memory_allocated(i) / 1024**3:.1f} GB")
-                print(f"  缓存内存: {torch.cuda.memory_reserved(i) / 1024**3:.1f} GB")
-                print(f"  多处理器数量: {torch.cuda.get_device_properties(i).multi_processor_count}")
+            # Just do one batch for now if we want quick check, or remove break to run all
+            # break 
             
-            # 检查当前设备
-            print(f"\n当前设备: {device}")
-            if device.type == 'cuda':
-                print(f"当前GPU索引: {device.index}")
-                print(f"当前GPU名称: {torch.cuda.get_device_name(device)}")
-        else:
-            print("没有可用的GPU，使用CPU")
-        
-        print(f"\n=== 并行推理状态 ===")
-        print(f"是否使用DataParallel: {hasattr(torch.nn, 'DataParallel')}")
-        print(f"是否使用DistributedDataParallel: {hasattr(torch.nn.parallel, 'DistributedDataParallel')}")
-    
-    n_chan = 512
-    k_max = 6
-    batch_size = 32
-    
-    # Paths
-    checkpoint_path = "./checkpoints/best_debug.pt"
-    
-    # Load test dataset
-    print("Loading test dataset...")
-    # test_set_path = "./sim_data/stage1_dataset_debug.npz"
-    # test_set_path = "./sim_data/stage1_dataset_1000sample_1c.npz"
-    test_set_path = "./sim_data/stage1_dataset_1sample_3c.npz"
-    test_set = Stage1Dataset(test_set_path)
-    test_loader = DataLoader(test_set, batch_size=batch_size, shuffle=False)
-    
-    # Load model
-    print("Loading model...")
-    model = load_model(checkpoint_path, in_chs=1, k_max=k_max, device=device)
-    
-    # Run inference
-    print("Running inference...")
-    since = time.time()
-    avg_loss = run_inference(model, test_loader, device, plot_interval=batch_size, save_dir="1sample")
-    
-    print(f"\nInference completed!")
-    print(f"Average test loss: {avg_loss:.4f}")
-
-    now = time.time()
-    total_time = now - since
-    total_samples = len(test_loader.dataset)
-    
-    print(f"\n=== 推理性能统计 ===")
-    print(f"总推理时间: {total_time:.2f} 秒")
-    print(f"总样本数: {total_samples}")
-    print(f"平均速度: {total_samples / total_time:.2f} spectrum/s")
-    print(f"平均每个样本时间: {total_time / total_samples * 1000:.2f} ms")
-    
-    if torch.cuda.is_available():
-        print(f"\n=== GPU 最终状态 ===")
-        print(f"最终GPU内存已用: {torch.cuda.memory_allocated() / 1024**3:.1f} GB")
-        print(f"最终GPU内存缓存: {torch.cuda.memory_reserved() / 1024**3:.1f} GB")
-        print(f"峰值GPU内存已用: {torch.cuda.max_memory_allocated() / 1024**3:.1f} GB")
+    avg_loss = np.mean(test_losses)
+    print(f"\nAverage Test MSE Loss: {avg_loss:.6f}")
+    return avg_loss
 
 
 if __name__ == "__main__":
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Using device: {device}")
+    
+    # Checkpoint path - change this to your model path
+    checkpoint_path = "checkpoints/best_model.pth"
+    
+    if not Path(checkpoint_path).exists():
+        print(f"Checkpoint not found: {checkpoint_path}")
+        # Try to find any checkpoint
+        ckpts = list(Path("checkpoints").glob("*.pth")) + list(Path("checkpoints").glob("*.pt"))
+        if ckpts:
+            checkpoint_path = str(ckpts[0])
+            print(f"Using alternative checkpoint: {checkpoint_path}")
+        else:
+            print("No checkpoints found. Exiting.")
+            exit(1)
+    
+    # Load model
+    model = load_model(checkpoint_path,k_max=10, device=device)
+    
+    # Load test data
+    # test_set_path = "./sim_data/stage1_debug_onebatch.npz"
+    test_set_path = "./sim_data/stage1_dataset_1000sample_6c.npz"
 
-    main()
+    test_set = Stage1Dataset(test_set_path)
+    test_loader = DataLoader(test_set, batch_size=32, shuffle=False)
+    
+    print(f"Test set size: {len(test_set)}")
+    
+    # Run inference
+    run_inference(model, test_loader, device, plot_interval=64)
 
 

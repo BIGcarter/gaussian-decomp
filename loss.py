@@ -3,357 +3,181 @@ from utils import gaussian_profile_torch
 from typing import Dict, Optional, Tuple
 import torch.nn.functional as F
 from scipy.optimize import linear_sum_assignment
+from torch import nn
 
-def gaussian_mixture_reconstruct(
-    A_hat: torch.Tensor,
-    mu_hat: torch.Tensor,
-    sigma_hat: torch.Tensor,
-    v: torch.Tensor,
-) -> torch.Tensor:
-
-    if v.dim() == 2: # 1, n_chan -> 1, 1, n_chan
-        v = v.unsqueeze(0)
-    if v.dim() == 1: # n_chan -> 1, 1, n_chan
-        v = v.view(1, 1, -1)
-
-    # B, K -> B, K, 1
-    A_hat = A_hat.unsqueeze(-1) 
-    mu_hat = mu_hat.unsqueeze(-1)
-    sigma_hat = sigma_hat.unsqueeze(-1)
+class HungarianMatch(nn.Module):
+    # Hungarain Match
+    # input :
+    # logits: B, K, 2
+    # parameter: B, K, 3
+    def __init__(
+        self,
+        cost_class: float = 1.0,
+        cost_mu: float = 1.0, cost_A: float = 0.2, cost_sigma: float = 0.2,
+        ):
+        super().__init__()
+        self.cost_class = cost_class
+        self.cost_mu = cost_mu
+        self.cost_A = cost_A
+        self.cost_sigma = cost_sigma
     
-    gaussians = gaussian_profile_torch(v, A_hat, mu_hat, sigma_hat)
-    y_hat = gaussians.sum(dim = 1)
+    @torch.no_grad()
+    def forward(self, pred_logits, pred_params, targets):
+        B, K, _ = pred_logits.shape
+        indices = []
 
-    return y_hat
+        prob = pred_logits.softmax(-1)
+        p_peak = prob[..., 1]  # B, K, 1
+        A_pred, mu_pred, sigma_pred = pred_params.unbind(dim=-1) # B, K, 3 -> 3 * [B, K, 1]
 
-def gaussian_reconstruct_batch(
-    A: torch.Tensor,
-    mu: torch.Tensor,
-    sigma: torch.Tensor,
-    v: torch.Tensor,
-    p: torch.Tensor = None,
-    eps: float = 1e-8,
-) -> torch.Tensor:
-    B, k_max = A.shape
-    L = v.shape[0]
-    v = v.view(1, 1, L)
-    mu = mu.view(B, k_max, 1)
-    sigma = sigma.view(B, k_max, 1)
-    A = A.view(B, k_max, 1)
-    if p is not None:
-        p = p.view(B, k_max, 1)
-        A_eff = A * p
-    else:
-        A_eff = A
+        for b in range(B):
+            tgt_A_all = targets["A"][b]  # K, 
+            tgt_mu_all = targets["mu"][b]  
+            tgt_sigma_all = targets["sigma"][b]  
+            mask_all = targets["mask_all"][b]
+
+            valid_idx = mask_all.nonzero(as_tuple=False).view(-1) # N_gt
+            N_i = valid_idx.numel()   # Note: .numel() returns the number of elements (thats why it's 'num el')
+
+            if N_i == 0:
+                indices.append(
+                    (
+                        torch.as_tensor([], dtype=torch.int32),
+                        torch.as_tensor([], dtype=torch.int32),
+                    )
+                )
+                continue
+
+            tgt_A = tgt_A_all[valid_idx]
+            tgt_mu = tgt_mu_all[valid_idx]
+            tgt_sigma = tgt_sigma_all[valid_idx]
+
+            p_peak_b = p_peak[b]  # K, 
+            A_pred_b = A_pred[b]  
+            mu_pred_b = mu_pred[b]  
+            sigma_pred_b = sigma_pred[b]  
+
+            C_cls = -p_peak_b[:, None]  # K,
+            # L1 loss
+            C_mu = (mu_pred_b[:, None] - tgt_mu[None, :]).abs()  # K, Ni
+            C_a = (A_pred_b[:, None] - tgt_A[None, :]).abs()  # K, Ni
+            C_sigma = (sigma_pred_b[:, None] - tgt_sigma[None, :]).abs()  # K, Ni
+
+            # total cost matrix
+            C = (self.cost_class * C_cls
+               + self.cost_mu * C_mu 
+               + self.cost_A * C_a
+               + self.cost_sigma * C_sigma).cpu() # K, Ni
+
+            # Hungarian algorithm implemented by scipy (would be performance bottleneck? test required.)
+            row_ind, col_ind = linear_sum_assignment(C)
+            idx_pred = torch.as_tensor(row_ind, dtype=torch.int32)
+            idx_gt_full = valid_idx[torch.as_tensor(col_ind, dtype=torch.int64)]
+
+            indices.append((idx_pred, idx_gt_full))
+
+        return indices
+
+class GaussianDecompLoss(nn.Module):
+    def __init__(
+        self,
+        matcher: HungarianMatch,
+        no_peak_weight: float = 0.05,
+        lambda_A: float = 1.0,
+        lambda_mu: float = 5.0,
+        lambda_sigma: float = 1.0,
+        lambda_recons: float = 1.0, # reconstruction loss weight (TBD. whether to use it.)
+    ):
+        super().__init__()
+        self.matcher = matcher
+        self.lambda_A = lambda_A
+        self.lambda_mu = lambda_mu
+        self.lambda_sigma = lambda_sigma
+        self.lambda_recons = lambda_recons
+
+        weight = torch.as_tensor([no_peak_weight, 1.0], dtype=torch.float32)
+        self.register_buffer("cls_weight", weight)
+
+    def _get_target_classes(self, indices, B, K, device):
+        target_classes = torch.zeros((B, K), dtype=torch.int64, device=device)
+        for b, (idx_pred, _) in enumerate(indices):
+            target_classes[b, idx_pred] = 1
+        return target_classes
     
-    gauss = A_eff * torch.exp(-(v - mu)**2 / (2 * (sigma**2 + eps)))
-    y = gauss.sum(dim = 1)
-    return y
+    def forward(self, outputs, targets):
+        B, K, _ = outputs["pred_logits"].shape
+        pred_logits = outputs["pred_logits"]  # B, K, 2
+        pred_params = outputs["pred_params"]  # B, K, 3
+        device = pred_logits.device
+        
+        indices = self.matcher(pred_logits, pred_params, targets)
+        target_classes = self._get_target_classes(indices, B, K, device)
 
+        pred_logits_flat = pred_logits.contiguous().view(-1, 2)    # B*K, 2 
+        target_classes_flat = target_classes.contiguous().view(-1)  # B*K, 
 
+        loss_cls = F.cross_entropy(pred_logits_flat, target_classes_flat, weight=self.cls_weight.to(device))
+        
+        A_pred, mu_pred, sigma_pred = pred_params.unbind(dim=-1) # B, K, 3 -> 3 * [B, K, 1]
 
-# def simple_loss(
-#     outputs: Dict[str, torch.Tensor],
-#     batchs: Dict[str, torch.Tensor],
-#     v: Optional[torch.Tensor] = None,
-# ) -> torch.Tensor:
-#     A_hat = outputs["A_hat"]
-#     mu_hat = outputs["mu_hat"]
-#     sigma_hat = outputs["sigma_hat"]
+        matched_A_pred = []
+        matched_mu_pred = []
+        matched_sigma_pred = []
 
-#     spectrum = batchs["spectrum"].to(A_hat.device)
-#     noise = batchs["noise"].to(A_hat.device)
-#     B, n_chan = spectrum.shape
-#     device = spectrum.device
+        matched_A_tgt = []
+        matched_mu_tgt = []
+        matched_sigma_tgt = []
 
-#     if v is None:
-#         v = torch.linspace(0.0, 1.0, n_chan, device = device)
-#     else:
-#         v = v.to(device)
-#         if v.dim() == 1:
-#             v = v.view(1, 1, -1)
-#         elif v.dim() == 2:
-#             v = v.unsqueeze(0)
+        for b, (idx_pred, idx_gt_full) in enumerate(indices):
+            if idx_pred.numel() == 0:
+                continue
+            # tgt = targets[b] # This was wrong
+            matched_A_pred.append(A_pred[b, idx_pred])
+            matched_mu_pred.append(mu_pred[b, idx_pred])
+            matched_sigma_pred.append(sigma_pred[b, idx_pred])
+            matched_A_tgt.append(targets["A"][b][idx_gt_full].to(device))
+            matched_mu_tgt.append(targets["mu"][b][idx_gt_full].to(device))
+            matched_sigma_tgt.append(targets["sigma"][b][idx_gt_full].to(device))
 
-#     eps = 1e-12
-#     y_hat = gaussian_mixture_reconstruct(A_hat, mu_hat, sigma_hat, v)
-#     noise  = noise.view(B, 1)
-#     chi2 = ((spectrum - y_hat)**2 / (noise**2 + eps)).mean()
-#     # chi2 = ((spectrum - y_hat)**2).mean() # Try plain MSE
+        if len(matched_A_pred) > 0:
+            A_p = torch.cat(matched_A_pred, dim=0)
+            mu_p = torch.cat(matched_mu_pred, dim=0)
+            sigma_p = torch.cat(matched_sigma_pred, dim=0)
+            A_t = torch.cat(matched_A_tgt, dim=0)
+            mu_t = torch.cat(matched_mu_tgt, dim=0)
+            sigma_t = torch.cat(matched_sigma_tgt, dim=0)
 
-#     return chi2 
+            loss_A = F.l1_loss(A_p, A_t)
+            loss_mu = F.l1_loss(mu_p, mu_t)
+            loss_sigma = F.l1_loss(sigma_p, sigma_t)
 
-# def loss_chi2_paramloss_bce(
-#     outputs: Dict[str, torch.Tensor],
-#     batchs: Dict[str, torch.Tensor],
-#     v: Optional[torch.Tensor] = None,
-#     weight_dict: Optional[Dict] = None,
-# ) -> torch.Tensor:
-
-#     A_hat = outputs["A_hat"]
-#     mu_hat = outputs["mu_hat"]
-#     sigma_hat = outputs["sigma_hat"]
-#     p_hat = outputs["p_hat"]
-
-#     A_true     = batchs["A"].to(A_hat.device)        # (B,K)
-#     mu_true    = batchs["mu"].to(A_hat.device)
-#     sigma_true = batchs["sigma"].to(A_hat.device)
-#     mask       = batchs["mask"].to(A_hat.device) 
-
-#     spectrum = batchs["spectrum"].to(A_hat.device)
-#     noise = batchs["noise"].to(A_hat.device)
-
-#     B, n_chan = spectrum.shape
-#     device = spectrum.device
-    
-#     if v is None:
-#         v = torch.linspace(0.0, 1.0, n_chan, device=device)  # (n_chan,)
-#     else:
-#         v = v.to(device)
-#         if v.dim() == 1:
-#             v = v.view(1, 1, -1)
-#         elif v.dim() == 2:
-#             v = v.unsqueeze(0)
-
-#     ## loss weight 
-#     if weight_dict is None:
-#         weight_dict = {
-#             "weight_chi2": 1.0,
-#             "weight_paramloss": 0.1,
-#             "weight_bce": 0.5,
-#             "weight_sparse_penalty": 0.1,
-#         }
-
-#     ## chi2 loss
-#     eps = 1e-12
-#     y_hat = gaussian_mixture_reconstruct(A_hat, mu_hat, sigma_hat, v)
-#     noise  = noise.view(B, 1)
-#     # chi2 = ((spectrum - y_hat)**2 / (noise**2 + eps)).mean()
-#     chi2 = ((spectrum - y_hat)**2).mean() # Try plain MSE
-
-#     ## parameter loss (sorted by mu)
-#     mu_true_sorted, idx_true = torch.sort(mu_true, dim=1)          # (B,K)
-#     A_true_sorted = A_true.gather(1, idx_true)                     
-#     sigma_true_sorted = sigma_true.gather(1, idx_true)              
-#     mask_sorted = mask.gather(1, idx_true)                     
-#     mask_float = mask_sorted.float()   # (B,K)
-
-#     mu_hat_sorted, idx_hat = torch.sort(mu_hat, dim=1)   
-#     A_hat_sorted = A_hat.gather(1, idx_hat)                       
-#     sigma_hat_sorted = sigma_hat.gather(1, idx_hat)          
-#     p_hat_sorted = p_hat.gather(1, idx_hat)       
-
-#     ### L1 form   (could be better?)   
-#     diff_A = torch.abs(A_true_sorted - A_hat_sorted) 
-#     diff_mu = torch.abs(mu_true_sorted - mu_hat_sorted) 
-#     diff_sigma = torch.abs(sigma_true_sorted - sigma_hat_sorted) 
-#     param_diff = diff_A + diff_mu + diff_sigma
-#     param_diff = mask_float * param_diff
-#     denom = mask_float.sum() + eps
-#     param_loss = param_diff.sum() / denom
-
-#     ## binary cross entropy loss
-#     p_target = mask_float
-#     bce_loss = F.binary_cross_entropy(p_hat_sorted, p_target)
-
-#     ## probability penalty
-#     p_penalty = p_hat_sorted.sum(1).mean()
-
-#     loss = weight_dict["weight_chi2"] * chi2 + \
-#            weight_dict["weight_paramloss"] * param_loss + \
-#            weight_dict["weight_bce"] * bce_loss + \
-#            weight_dict["weight_sparse_penalty"] * p_penalty
-
-    
-
-#     return loss, chi2, param_loss, bce_loss, p_penalty
-
-
-def hungarian_match(    
-        A_pred: torch.Tensor,      # (k_max,)
-        mu_pred: torch.Tensor,     # (k_max,)
-        sigma_pred: torch.Tensor,  # (k_max,)
-        A_gt: torch.Tensor,        # (k_max,)
-        mu_gt: torch.Tensor,       # (k_max,)
-        sigma_gt: torch.Tensor,    # (k_max,)
-        p_gt: torch.Tensor,        # (k_max,), 0/1
-        hg_A: float = 1.0,
-        hg_mu: float = 1.0,
-        hg_sigma: float = 1.0,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    device = A_pred.device
-    true_mask = p_gt > 0.5
-    n_true = true_mask.sum().item()
-    A_gt_true = A_gt[true_mask]
-    mu_gt_true = mu_gt[true_mask]
-    sigma_gt_true = sigma_gt[true_mask]
-
-    k_max = A_pred.shape[0]
-
-    Ap = A_pred.unsqueeze(1)
-    At = A_gt_true.unsqueeze(0)
-    mu_p = mu_pred.unsqueeze(1)
-    mu_t = mu_gt_true.unsqueeze(0)
-    sigma_p = sigma_pred.unsqueeze(1)
-    sigma_t = sigma_gt_true.unsqueeze(0)
-
-    cost_A = torch.abs(Ap - At) 
-    cost_mu = torch.abs(mu_p - mu_t) 
-    cost_sigma = torch.abs(sigma_p - sigma_t) 
-    cost = cost_A * hg_A + cost_mu * hg_mu + cost_sigma * hg_sigma
-    cost_np = cost.detach().cpu().numpy()
-    row_id, col_id = linear_sum_assignment(cost_np)
-
-    pred_indices = torch.as_tensor(row_id, device=device, dtype=torch.long)
-    gt_indices = torch.as_tensor(col_id, device=device, dtype=torch.long)
-
-    target_p = torch.zeros(k_max, device=device, dtype=torch.float32)
-    target_p[pred_indices] = 1.0
-
-    return pred_indices, gt_indices, true_mask, n_true, target_p
-
-def mse_loss(
-    pred: Dict[str, torch.Tensor],
-    target: Dict[str, torch.Tensor],
-    x_grid: torch.Tensor,
-    use_p: bool = True,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-
-    p_pred = pred["p"]
-    A_pred = pred["A"]
-    mu_pred = pred["mu"]
-    sigma_pred = pred["sigma"]
-
-    y_true = target["y"]
-    
-    if use_p:
-        y_pred = gaussian_reconstruct_batch(A_pred, mu_pred, sigma_pred, x_grid, p=p_pred)
-    else:
-        y_pred = gaussian_reconstruct_batch(A_pred, mu_pred, sigma_pred, x_grid, p=None)
-
-    mse = F.mse_loss(y_pred, y_true)
-    return mse, y_pred
-
-
-def loss_mse_hungarian_bce(
-    preds: Dict[str, torch.Tensor],
-    target: Dict[str, torch.Tensor],
-    x_grid: torch.Tensor,
-    hungarian_dict: Optional[Dict] = None,
-    weight_dict: Optional[Dict] = None,
-    param_loss_dict: Optional[Dict] = None,
-) -> Dict[str, torch.Tensor]:
-
-    if weight_dict is None:
-        weight_dict = {
-            "weight_chi2": 1.0,
-            "weight_paramloss": 0.1,
-            "weight_bce": 0.5,
-            "weight_sparse_penalty": 0.1,
+            loss_reg = (
+                self.lambda_A * loss_A
+                + self.lambda_mu * loss_mu
+                + self.lambda_sigma * loss_sigma
+            )
+        else:
+            loss_A = torch.tensor(0.0, device=device)
+            loss_mu = torch.tensor(0.0, device=device)
+            loss_sigma = torch.tensor(0.0, device=device)
+            loss_reg = torch.tensor(0.0, device=device)
+        
+        loss_dict = {
+            "loss_cls": loss_cls,
+            "loss_reg": loss_reg,
+            "loss_A": loss_A * self.lambda_A,
+            "loss_mu": loss_mu * self.lambda_mu,
+            "loss_sigma": loss_sigma * self.lambda_sigma,
         }
 
-    if param_loss_dict is None:
-        param_loss_dict = {
-            "w_A": 1.0,
-            "w_mu": 1.0,
-            "w_sigma": 1.0,
-        }
+        loss = loss_cls + loss_reg
+        return loss, loss_dict
 
-    if hungarian_dict is None:
-        hungarian_dict = {
-            "hg_A": 1.0,
-            "hg_mu": 1.0,
-            "hg_sigma": 1.0,
-        }
-    
-    p_pred = preds["p"]
-    A_pred = preds["A"]
-    mu_pred = preds["mu"]
-    sigma_pred = preds["sigma"]
 
-    p_gt = target["p"]
-    A_gt = target["A"]
-    mu_gt = target["mu"]
-    sigma_gt = target["sigma"]
-    y_true    = target["y"]
 
-    B, k_max = p_pred.shape
-    device = p_pred.device
 
-    total_loss_p = 0.0
-    total_loss_A = 0.0
-    total_loss_mu = 0.0
-    total_loss_sigma = 0.0
-    total_loss_param = 0.0
 
-    for b in range(B):
-        p_b = p_pred[b]
-        A_b = A_pred[b]
-        mu_b = mu_pred[b]
-        sigma_b = sigma_pred[b]
 
-        A_gt_b = A_gt[b]
-        mu_gt_b = mu_gt[b]
-        sigma_gt_b = sigma_gt[b]
-        p_gt_b = p_gt[b]
-
-        pred_idx, gt_idx, true_mask, n_true, target_p = hungarian_match(
-            A_b, mu_b, sigma_b, A_gt_b, mu_gt_b, sigma_gt_b, p_gt_b, **hungarian_dict
-        )
-
-        total_loss_p += F.binary_cross_entropy(p_b, target_p)
-
-        A_gt_true = A_gt_b[true_mask]
-        mu_gt_true = mu_gt_b[true_mask]
-        sigma_gt_true = sigma_gt_b[true_mask]
-
-        A_pred_m = A_b[pred_idx]
-        mu_pred_m= mu_b[pred_idx]
-        sigma_pred_m = sigma_b[pred_idx]
-
-        total_loss_A += F.mse_loss(A_pred_m, A_gt_true)
-        total_loss_mu += F.mse_loss(mu_pred_m, mu_gt_true)
-        total_loss_sigma += F.mse_loss(sigma_pred_m, sigma_gt_true)
-
-    total_loss_A /= B
-    total_loss_mu /= B
-    total_loss_sigma /= B
-    total_loss_param = param_loss_dict["w_A"] * total_loss_A + \
-                       param_loss_dict["w_mu"] * total_loss_mu + \
-                       param_loss_dict["w_sigma"] * total_loss_sigma
-
-    loss_mse, y_pred = mse_loss(pred=preds, target={"y": y_true}, x_grid=x_grid, use_p=False)
-
-    weight_chi2 = weight_dict["weight_chi2"]
-    weight_paramloss = weight_dict["weight_paramloss"]
-    weight_bce = weight_dict["weight_bce"]
-
-    dyn_weight = False
-    if dyn_weight:
-        w_chi2 = 1.0/loss_mse
-        w_param = 1.0/total_loss_param
-        w_bce = 1.0/total_loss_p
-
-        w = w_chi2 + w_param + w_bce
-
-        weight_chi2 = w_chi2/w
-        weight_paramloss = w_param/w
-        weight_bce = w_bce/w
-    
-    loss_total = weight_chi2 * loss_mse + \
-                 weight_paramloss * total_loss_param + \
-                 weight_bce * total_loss_p
-
-    return {
-        "loss_total": loss_total,
-        "loss_mse": loss_mse * weight_chi2,
-        "total_loss_param": total_loss_param * weight_paramloss,
-        "total_loss_p": total_loss_p * weight_bce,
-        "total_loss_A": total_loss_A,
-        "total_loss_mu": total_loss_mu,
-        "total_loss_sigma": total_loss_sigma,
-        "y_pred": y_pred,
-    }
 
     
 

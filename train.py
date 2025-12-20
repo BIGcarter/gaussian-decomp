@@ -2,7 +2,7 @@ import os
 from time import time_ns 
 import time
 import torch 
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, ConcatDataset, WeightedRandomSampler
 import torch.nn as nn 
 import numpy as np
 import matplotlib.pyplot as plt 
@@ -10,7 +10,7 @@ from typing import Dict, Optional, Tuple
 import argparse
 
 from model import GaussianDETR1D
-from utils import Stage1Dataset
+from utils import GaussianDataset
 from loss import HungarianMatch, GaussianDecompLoss
 from loss_tracker import LossTracker
 
@@ -27,8 +27,16 @@ def train_one_epoch(
         "total": 0.0, "loss_cls": 0.0, "loss_A": 0.0, "loss_mu": 0.0, "loss_sigma": 0.0
     }
     n_batchs = 0
-    matcher = HungarianMatch()
-    losser = GaussianDecompLoss(matcher)
+    matcher = HungarianMatch(cost_class=loss_weight.get("hungarian_cls", 1.0), 
+                             cost_mu=loss_weight.get("hungarian_mu", 1.0),
+                             cost_A=loss_weight.get("hungarian_A", 1.0),
+                             cost_sigma=loss_weight.get("hungarian_sigma", 1.0))
+                             
+    losser = GaussianDecompLoss(matcher, 
+                                lambda_cls=loss_weight.get("loss_cls", 1.0),
+                                lambda_A=loss_weight.get("loss_A", 1.0),
+                                lambda_mu=loss_weight.get("loss_mu", 3.0),
+                                lambda_sigma=loss_weight.get("loss_sigma", 5.0))
 
     for batch in dataloader:
         # Move all tensors in the batch to the device
@@ -42,7 +50,7 @@ def train_one_epoch(
             "A": batch["A"],
             "mu": batch["mu"],
             "sigma": batch["sigma"],
-            "mask_all": batch["mask"].float(),
+            "mask": batch["mask"].float(),
         }
 
         optimizer.zero_grad()
@@ -75,12 +83,19 @@ def evaluate(
         "total": 0.0, "loss_cls": 0.0, "loss_A": 0.0, "loss_mu": 0.0, "loss_sigma": 0.0
     }
     n_batchs = 0
-
-    matcher = HungarianMatch()
-    losser = GaussianDecompLoss(matcher)
+    
+    matcher = HungarianMatch(cost_class=loss_weight.get("hungarian_cls", 1.0), 
+                             cost_mu=loss_weight.get("hungarian_mu", 1.0),
+                             cost_A=loss_weight.get("hungarian_A", 1.0),
+                             cost_sigma=loss_weight.get("hungarian_sigma", 1.0))
+                             
+    losser = GaussianDecompLoss(matcher, 
+                                lambda_cls=loss_weight.get("loss_cls", 1.0),
+                                lambda_A=loss_weight.get("loss_A", 1.0),
+                                lambda_mu=loss_weight.get("loss_mu", 3.0),
+                                lambda_sigma=loss_weight.get("loss_sigma", 5.0))
     
     for batch in dataloader:
-        # Move all tensors in the batch to the device
         batch = {k: v.to(device) for k, v in batch.items()}
         spectrum = batch["spectrum"]
         if spectrum.dim() == 2:
@@ -91,7 +106,7 @@ def evaluate(
             "A": batch["A"],
             "mu": batch["mu"],
             "sigma": batch["sigma"],
-            "mask_all": batch["mask"].float(),
+            "mask": batch["mask"].float(),
         }
 
         outputs = model(spectrum)
@@ -120,53 +135,87 @@ def main():
         return 
 
     batch_size = 32
-    num_epochs = 5000 # Restored to 100
+    num_epochs = 600 
     lr = 5e-6
+    warmup_epochs = 40
     k_max = 10
     n_chan = 512
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
 
-    train_set_path = "./sim_data/stage1_dataset_1000sample_6c.npz"
-    # train_set_path = "./sim_data/stage1_dataset_testing_5k.npz"
-    test_set_path  = "./sim_data/stage1_dataset_1000sample_6c.npz"
+    train_set_stage1_path = "./sim_data/stage1_50k_noblending.npz"
+    train_set_stage2_path = "./sim_data/stage2_20k_blending.npz"
 
-    # debug_path = "./sim_data/stage1_dataset_debug.npz"
-    # debugtest_path = "./sim_data/stage1_dataset_debug_test.npz"
+    test_set_stage1_path = "./sim_data/stage1_test_5k_noblending.npz"
+    test_set_stage2_path = "./sim_data/stage2_test_5k_blending.npz"
 
-    # debug_path     = "./sim_data/stage1_dataset_1000sample_1c.npz"
-    # debugtest_path = "./sim_data/stage1_dataset_1000sample_1c.npz"
+    train_set_stage1 = GaussianDataset(train_set_stage1_path)
+    train_set_stage2 = GaussianDataset(train_set_stage2_path)
+    test_set_stage1 = GaussianDataset(test_set_stage1_path)
+    test_set_stage2 = GaussianDataset(test_set_stage2_path)
+    train_set_concat = ConcatDataset([train_set_stage1, train_set_stage2])
 
-    debug_path = "./sim_data/stage1_debug_onebatch.npz"
-    debugtest_path = "./sim_data/stage1_debug_onebatch.npz"
+    n_stage1, n_stage2 = len(train_set_stage1), len(train_set_stage2)
 
-    # train_set = Stage1Dataset(debug_path)
-    # test_set = Stage1Dataset(debugtest_path)
+    def get_weighted_dataloader(stage2_ratio, batch_size):
+        # modify dataloader and sampler during training
+        if stage2_ratio <= 0.0:
+            weight_stage1 = 1.0 / n_stage1
+            weight_stage2 = 0.0
+        else:
+            weight_stage1 = (1 - stage2_ratio) / n_stage1
+            weight_stage2 = stage2_ratio / n_stage2
+            
+        weights = [weight_stage1] * n_stage1 + [weight_stage2] * n_stage2
+        weights = torch.DoubleTensor(weights)
+                
+        sampler = WeightedRandomSampler(
+            weights=weights, 
+            num_samples=1500*batch_size, 
+            replacement=True
+        )
+        
+        loader = DataLoader(
+            train_set_concat, 
+            batch_size=batch_size, 
+            sampler=sampler,
+        )
+        return loader
 
-    # print(f"Train set: {debug_path}")
-    # print(f"Test set: {debugtest_path}")
+    assert train_set_stage1.n_chan == n_chan
 
-    train_set = Stage1Dataset(train_set_path)
-    test_set = Stage1Dataset(test_set_path)
-
-    assert train_set.n_chan == n_chan
-    assert train_set.k_max <= k_max, f"Dataset k_max ({train_set.k_max}) exceeds model k_max ({k_max})"
-
-    train_loader = DataLoader(train_set, batch_size=batch_size, shuffle=True)
-    test_loader  = DataLoader(test_set,  batch_size=batch_size, shuffle=False)
+    test_loader_stage1 = DataLoader(test_set_stage1, batch_size=batch_size, shuffle=False)
+    test_loader_stage2 = DataLoader(test_set_stage2, batch_size=batch_size, shuffle=False)
+    
+    n_test_stage1 = len(test_set_stage1)
+    n_test_stage2 = len(test_set_stage2)
 
     model = GaussianDETR1D(K_max=k_max, dropout=0.1).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=1e-4)
     
+    # Learning Rate decreases when validation loss plateaus
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer, 
+        mode='min', 
+        factor=0.7, 
+        patience=20, 
+        min_lr=1e-8,
+        cooldown=10,
+    )
 
     x_grid = torch.linspace(0.0, 1.0, n_chan).to(device)
 
     loss_weight = {
-        "loss_cls": 2.0,
+        "loss_cls": 10.0,
         "loss_A": 1.0,
         "loss_mu": 5.0,
-        "loss_sigma": 1.0,
+        "loss_sigma": 50.0,
+        "hungarian_cls": 1.0,
+        "hungarian_A": 1.0,
+        "hungarian_mu": 5.0,
+        "hungarian_sigma": 1.0,
     }
+    print(f"Loss weights: {loss_weight}")
 
     best_test_loss = float("inf")
     
@@ -190,6 +239,11 @@ def main():
             elif "best_test_loss" in checkpoint:
                  best_test_loss = checkpoint["best_test_loss"]
             
+            # Load scheduler state if available
+            if "scheduler_state_dict" in checkpoint:
+                scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
+                print("Scheduler state loaded.")
+
             print(f"Resumed from epoch {checkpoint['epoch']}, best test loss: {best_test_loss:.4f}")
             
             # If add_epochs is specified, update num_epochs
@@ -203,9 +257,73 @@ def main():
             print(f"Checkpoint not found: {args.resume}, starting from scratch.")
 
     print("Training start...")
+
+    weight_stage2_total = np.array([0.0, 0.2, 0.5, 0.8])
+    
+    # Initialize loader with initial state
+    current_stage2_ratio = weight_stage2_total[0]
+    if start_epoch > 150: current_stage2_ratio = weight_stage2_total[1]
+    if start_epoch > 300: current_stage2_ratio = weight_stage2_total[2]
+    if start_epoch > 450: current_stage2_ratio = weight_stage2_total[3]
+    
+    train_loader = get_weighted_dataloader(current_stage2_ratio, batch_size)
+    print(f"Initialized DataLoader with Stage 2 ratio: {current_stage2_ratio}")
+
     for epoch in range(start_epoch, num_epochs + 1):
         if epoch == 1:
             time_start = time.time()
+        
+        # Warmup
+        if epoch <= warmup_epochs:
+            warmup_lr = lr * (epoch / warmup_epochs)
+            for param_group in optimizer.param_groups:
+                param_group['lr'] = warmup_lr
+
+        # Update DataLoader at specific epochs
+        if epoch in [151, 301, 451]:
+            if epoch == 151:
+                ratio = weight_stage2_total[1]
+            elif epoch == 301:
+                ratio = weight_stage2_total[2]
+            elif epoch == 451:
+                ratio = weight_stage2_total[3]
+                
+            print(f"Epoch {epoch}: Updating DataLoader with Stage 2 ratio {ratio}...")
+            current_stage2_ratio = ratio
+            
+            # Save checkpoint before transition
+            ckpt_path_transition = f"checkpoints/model_epoch_{epoch-1}.pth"
+            print(f"Saving transition model to {ckpt_path_transition}...")
+            torch.save(
+                {
+                    "model_state_dict": model.state_dict(),
+                    "optimizer_state_dict": optimizer.state_dict(),
+                    "scheduler_state_dict": scheduler.state_dict(),
+                    "epoch": epoch-1,
+                },
+                ckpt_path_transition
+            )
+
+            train_loader = get_weighted_dataloader(ratio, batch_size)
+            
+            # Reset best_test_loss at every curriculum transition
+            print(f"New curriculum phase (Stage 2 ratio: {ratio}). Resetting best_test_loss...")
+            best_test_loss = float("inf")
+            
+            # Reset Learning Rate and Scheduler
+            print(f"Resetting learning rate to {lr} and clearing scheduler state...")
+            for param_group in optimizer.param_groups:
+                param_group['lr'] = lr
+            
+            # Re-initialize scheduler to reset its internal state (cooldown, best, etc.)
+            scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+                optimizer, 
+                mode='min', 
+                factor=0.7, 
+                patience=20, 
+                min_lr=1e-8,
+                cooldown=10,
+            )
 
         train_loss = train_one_epoch(model, train_loader, optimizer, device, x_grid, loss_weight)
         if epoch == 1:
@@ -213,14 +331,49 @@ def main():
             print(f"First epoch training time: {time_end - time_start:.4f} seconds")
             print(f"Total training time would be {num_epochs * (time_end - time_start) / 60:.4f} minutes")
         
-        test_loss  = evaluate(model, test_loader, device, x_grid, loss_weight)
+        # always monitor stage1 performance
+        test_loss_s1 = evaluate(model, test_loader_stage1, device, x_grid, loss_weight)
         
+        test_loss = {k: v for k, v in test_loss_s1.items()} # Start with S1 values (if S2 is 0 ratio)
+        
+        # record stage1 losses
+        for k, v in test_loss_s1.items():
+            test_loss[f"s1_{k}"] = v
+        
+        # record stage2 losses
+        s2_keys = ["total", "loss_cls", "loss_A", "loss_mu", "loss_sigma"]
+        for k in s2_keys:
+            test_loss[f"s2_{k}"] = 0.0
+
+        test_str = f"Test Loss (S1): {test_loss_s1['total']:.4f}"
+
+        # monitor stage2 when stage2 is included
+        if current_stage2_ratio > 0.0: 
+            test_loss_s2 = evaluate(model, test_loader_stage2, device, x_grid, loss_weight)
+            
+            for k, v in test_loss_s2.items():
+                test_loss[f"s2_{k}"] = v
+            
+            total_n = n_test_stage1 + n_test_stage2
+            for k in s2_keys:
+                test_loss[k] = (test_loss_s1[k] * n_test_stage1 + test_loss_s2[k] * n_test_stage2) / total_n
+                
+            test_str = (f"Test Loss (Combined): {test_loss['total']:.4f}\n"
+                        f"  - S1: {test_loss_s1['total']:.4f}\n"
+                        f"  - S2: {test_loss_s2['total']:.4f}")
+        
+        # Scheduler Step
+        if epoch > warmup_epochs:
+            scheduler.step(test_loss['total'])
+
+
         current_lr = optimizer.param_groups[0]['lr']
         loss_tracker.add_epoch(epoch, train_loss, test_loss, lr=current_lr)
+        print(f"Epoch {epoch}: Current learning rate is {current_lr}")
 
         print(f"Epoch [{epoch}/{num_epochs}], \n"
               f"Train Loss: {train_loss['total']:.4f} (Cls: {train_loss['loss_cls']:.4f}, A: {train_loss['loss_A']:.4f}, mu: {train_loss['loss_mu']:.4f}, sigma: {train_loss['loss_sigma']:.4f}),\n "
-              f"Test Loss: {test_loss['total']:.4f} (Cls: {test_loss['loss_cls']:.4f}, A: {test_loss['loss_A']:.4f}, mu: {test_loss['loss_mu']:.4f}, sigma: {test_loss['loss_sigma']:.4f})")
+              f"{test_str}")
         
         # Save best model
         if test_loss["total"] < best_test_loss:
@@ -232,6 +385,7 @@ def main():
                 {
                     "model_state_dict": model.state_dict(),
                     "optimizer_state_dict": optimizer.state_dict(),
+                    "scheduler_state_dict": scheduler.state_dict(),
                     "epoch": epoch,
                     "test_loss": test_loss,
                     "best_test_loss": best_test_loss,
@@ -245,6 +399,7 @@ def main():
             {
                 "model_state_dict": model.state_dict(),
                 "optimizer_state_dict": optimizer.state_dict(),
+                "scheduler_state_dict": scheduler.state_dict(),
                 "epoch": epoch,
                 "test_loss": test_loss,
                 "best_test_loss": best_test_loss,
@@ -252,8 +407,7 @@ def main():
             ckpt_path_last
         )
     
-    # Plotting using LossTracker's built-in plot method
-    loss_tracker.plot('training_history_debug.png')
+    loss_tracker.plot('training_history_curriculum.png')
     
 
 

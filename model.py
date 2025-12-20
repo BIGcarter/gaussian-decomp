@@ -501,10 +501,6 @@ class GaussianDETR1D(nn.Module):
         self._init_heads()
 
     def _init_heads(self):
-        # Init class head bias
-        # We want to bias towards "no object" (class 0)
-        # 0: background, 1: object
-        # prob(object) = 0.01 -> log(p/(1-p)) = log(0.01/0.99) = -4.595
         prior_prob = 0.01
         bias_value = -math.log((1 - prior_prob) / prior_prob)
         
@@ -515,9 +511,6 @@ class GaussianDETR1D(nn.Module):
 
         # Init param head bias
         nn.init.constant_(self.param_head.mlp[-1].bias, 0.0)
-        # A (idx 0): softplus. target ~ 0.1 => x = log(exp(0.1)-1) ~ -2.25
-        # mu (idx 1): sigmoid. target ~ 0.5 => x = 0
-        # sigma (idx 2): softplus. target ~ 0.01 => x = log(exp(0.01)-1) ~ -4.6
         
         bias_A = math.log(math.exp(0.1) - 1)
         bias_mu = 0.0

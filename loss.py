@@ -34,7 +34,7 @@ class HungarianMatch(nn.Module):
             tgt_A_all = targets["A"][b]  # K, 
             tgt_mu_all = targets["mu"][b]  
             tgt_sigma_all = targets["sigma"][b]  
-            mask_all = targets["mask_all"][b]
+            mask_all = targets["mask"][b]
 
             valid_idx = mask_all.nonzero(as_tuple=False).view(-1) # N_gt
             N_i = valid_idx.numel()   # Note: .numel() returns the number of elements (thats why it's 'num el')
@@ -83,6 +83,7 @@ class GaussianDecompLoss(nn.Module):
         self,
         matcher: HungarianMatch,
         no_peak_weight: float = 0.05,
+        lambda_cls: float = 1.0,
         lambda_A: float = 1.0,
         lambda_mu: float = 5.0,
         lambda_sigma: float = 1.0,
@@ -90,6 +91,7 @@ class GaussianDecompLoss(nn.Module):
     ):
         super().__init__()
         self.matcher = matcher
+        self.lambda_cls = lambda_cls
         self.lambda_A = lambda_A
         self.lambda_mu = lambda_mu
         self.lambda_sigma = lambda_sigma
@@ -163,14 +165,14 @@ class GaussianDecompLoss(nn.Module):
             loss_reg = torch.tensor(0.0, device=device)
         
         loss_dict = {
-            "loss_cls": loss_cls,
+            "loss_cls": loss_cls * self.lambda_cls,
             "loss_reg": loss_reg,
             "loss_A": loss_A * self.lambda_A,
             "loss_mu": loss_mu * self.lambda_mu,
             "loss_sigma": loss_sigma * self.lambda_sigma,
         }
 
-        loss = loss_cls + loss_reg
+        loss = loss_cls * self.lambda_cls + loss_reg
         return loss, loss_dict
 
 

@@ -10,7 +10,11 @@ class LossTracker:
             "total": [], "loss_cls": [], "loss_A": [], "loss_mu": [], "loss_sigma": []
         }
         self.test_losses: Dict[str, List[float]] = {
-            "total": [], "loss_cls": [], "loss_A": [], "loss_mu": [], "loss_sigma": []
+            "total": [], "loss_cls": [], "loss_A": [], "loss_mu": [], "loss_sigma": [],
+            # Stage 1 specific
+            "s1_total": [], "s1_loss_cls": [], "s1_loss_A": [], "s1_loss_mu": [], "s1_loss_sigma": [],
+            # Stage 2 specific
+            "s2_total": [], "s2_loss_cls": [], "s2_loss_A": [], "s2_loss_mu": [], "s2_loss_sigma": []
         }
         self.learning_rates: List[float] = []
         self.epochs: List[int] = []
@@ -26,7 +30,8 @@ class LossTracker:
         """
         epoch: epoch number
         train_loss: dict with keys 'total', 'loss_cls', 'loss_A', 'loss_mu', 'loss_sigma'
-        test_loss: dict with keys 'total', 'loss_cls', 'loss_A', 'loss_mu', 'loss_sigma'
+        test_loss: dict with keys 'total', 'loss_cls', 'loss_A', 'loss_mu', 'loss_sigma',
+                   and optional s1_*, s2_* keys
         lr: current learning rate
         """
         self.epochs.append(epoch)
@@ -34,6 +39,8 @@ class LossTracker:
         
         for key in self.train_losses:
             self.train_losses[key].append(train_loss.get(key, 0.0))
+            
+        for key in self.test_losses:
             self.test_losses[key].append(test_loss.get(key, 0.0))
             
         self.save()  # 实时保存
@@ -68,13 +75,31 @@ class LossTracker:
                         "total": [], "loss_cls": [], "loss_A": [], "loss_mu": [], "loss_sigma": []
                     }
                      self.test_losses = {
-                        "total": [], "loss_cls": [], "loss_A": [], "loss_mu": [], "loss_sigma": []
+                        "total": [], "loss_cls": [], "loss_A": [], "loss_mu": [], "loss_sigma": [],
+                        "s1_total": [], "s1_loss_cls": [], "s1_loss_A": [], "s1_loss_mu": [], "s1_loss_sigma": [],
+                        "s2_total": [], "s2_loss_cls": [], "s2_loss_A": [], "s2_loss_mu": [], "s2_loss_sigma": []
                     }
                      self.epochs = []
                      print("Detected old log format. Starting fresh.")
                 else:
                     self.train_losses = train_losses
-                self.test_losses = data.get("test_losses", {})
+                
+                # Check if loaded test_losses has new keys, if not, fill them
+                loaded_test_losses = data.get("test_losses", {})
+                expected_keys = [
+                    "total", "loss_cls", "loss_A", "loss_mu", "loss_sigma",
+                    "s1_total", "s1_loss_cls", "s1_loss_A", "s1_loss_mu", "s1_loss_sigma",
+                    "s2_total", "s2_loss_cls", "s2_loss_A", "s2_loss_mu", "s2_loss_sigma"
+                ]
+                
+                self.test_losses = {}
+                n_epochs = len(self.epochs)
+                for k in expected_keys:
+                    if k in loaded_test_losses:
+                        self.test_losses[k] = loaded_test_losses[k]
+                    else:
+                        self.test_losses[k] = [0.0] * n_epochs
+                
                 self.learning_rates = data.get("learning_rates", [])
                 if len(self.learning_rates) < len(self.epochs):
                     self.learning_rates.extend([0.0] * (len(self.epochs) - len(self.learning_rates)))
@@ -93,38 +118,69 @@ class LossTracker:
             print("No data to plot.")
             return
 
-        plt.figure(figsize=(18, 12))
+        plt.figure(figsize=(24, 18))
         
         # Define plot configuration
-        plots = [
-            ("Total Loss", "total", 1),
-            ("Classification Loss", "loss_cls", 2),
-            ("Amplitude Loss", "loss_A", 3),
-            ("Position (mu) Loss", "loss_mu", 4),
-            ("Width (sigma) Loss", "loss_sigma", 5),
+        # Row 1: Combined Metrics
+        # Row 2: Stage 1 Metrics
+        # Row 3: Stage 2 Metrics
+        
+        # We will create a 3x6 grid (last col for LR)
+        # But to keep it simple, let's do 3 rows of 5 cols + LR separately?
+        # Or just stick to current layout but add lines.
+        
+        # Better: 5 subplots (Total, Cls, A, Mu, Sigma), each showing Train, Test Combined, Test S1, Test S2
+        
+        metric_names = [
+            ("Total Loss", "total"),
+            ("Classification Loss", "loss_cls"),
+            ("Amplitude Loss", "loss_A"),
+            ("Position (mu) Loss", "loss_mu"),
+            ("Width (sigma) Loss", "loss_sigma"),
         ]
         
-        for title, key, idx in plots:
-            plt.subplot(2, 3, idx)
-            plt.plot(self.epochs, train_losses[key], label='Train', linewidth=2)
-            plt.plot(self.epochs, test_losses[key], label='Test', linewidth=2)
+        for i, (title, key) in enumerate(metric_names):
+            plt.subplot(2, 3, i + 1)
+            
+            # Train
+            plt.plot(self.epochs, train_losses[key], label='Train', linewidth=1.5)
+            
+            # Test Combined
+            plt.plot(self.epochs, test_losses[key], label='Test (Combined)', linewidth=1.5)
+            
+            # Test S1 (dashed)
+            s1_key = f"s1_{key}"
+            if s1_key in test_losses:
+                s1_data = test_losses[s1_key]
+                # Filter out 0 values (or very close to 0)
+                mask_s1 = s1_data > 1e-9
+                if np.any(mask_s1):
+                    plt.plot(np.array(self.epochs)[mask_s1], s1_data[mask_s1], label='Test S1', linestyle='--', alpha=0.7)
+                
+            # Test S2 (dotted)
+            s2_key = f"s2_{key}"
+            if s2_key in test_losses:
+                 s2_data = test_losses[s2_key]
+                 # Filter out 0 values
+                 mask_s2 = s2_data > 1e-9
+                 if np.any(mask_s2):
+                      plt.plot(np.array(self.epochs)[mask_s2], s2_data[mask_s2], label='Test S2', linestyle=':', alpha=0.7)
+
             plt.title(title)
             plt.xlabel('Epoch')
             plt.ylabel('Loss')
             plt.legend()
             plt.grid(True, alpha=0.3)
             
-        # Plot learning rate
+        # Learning Rate
         plt.subplot(2, 3, 6)
-        plt.plot(self.epochs, self.learning_rates, label='Learning Rate', color='purple', linewidth=2)
-        plt.title("Learning Rate")
+        plt.plot(self.epochs, self.learning_rates, label='Learning Rate', color='purple')
+        plt.title('Learning Rate')
         plt.xlabel('Epoch')
         plt.ylabel('LR')
         plt.legend()
         plt.grid(True, alpha=0.3)
-        # plt.yscale('log')
-
+        
         plt.tight_layout()
-        plt.savefig(save_plot_path, dpi=150)
-        print(f"Loss plot saved to {save_plot_path}")
+        plt.savefig(save_plot_path)
         plt.close()

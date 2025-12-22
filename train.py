@@ -6,7 +6,6 @@ from torch.utils.data import DataLoader, ConcatDataset, WeightedRandomSampler
 import torch.nn as nn 
 import numpy as np
 import matplotlib.pyplot as plt 
-from typing import Dict, Optional, Tuple
 import argparse
 
 from model import GaussianDETR1D
@@ -24,7 +23,7 @@ def train_one_epoch(
 ) -> Dict[str, float]:
     model.train()
     running_loss = {
-        "total": 0.0, "loss_cls": 0.0, "loss_A": 0.0, "loss_mu": 0.0, "loss_sigma": 0.0
+        "total": 0.0, "loss_cls": 0.0, "loss_A": 0.0, "loss_mu": 0.0, "loss_sigma": 0.0, "loss_recons": 0.0
     }
     n_batchs = 0
     matcher = HungarianMatch(cost_class=loss_weight.get("hungarian_cls", 1.0), 
@@ -36,7 +35,8 @@ def train_one_epoch(
                                 lambda_cls=loss_weight.get("loss_cls", 1.0),
                                 lambda_A=loss_weight.get("loss_A", 1.0),
                                 lambda_mu=loss_weight.get("loss_mu", 3.0),
-                                lambda_sigma=loss_weight.get("loss_sigma", 5.0))
+                                lambda_sigma=loss_weight.get("loss_sigma", 5.0),
+                                lambda_recons=loss_weight.get("loss_recons", 5.0))
 
     for batch in dataloader:
         # Move all tensors in the batch to the device
@@ -51,6 +51,7 @@ def train_one_epoch(
             "mu": batch["mu"],
             "sigma": batch["sigma"],
             "mask": batch["mask"].float(),
+            "spectrum": y_true, 
         }
 
         optimizer.zero_grad()
@@ -66,6 +67,7 @@ def train_one_epoch(
         running_loss["loss_A"] += loss_dict["loss_A"].item()
         running_loss["loss_mu"] += loss_dict["loss_mu"].item()
         running_loss["loss_sigma"] += loss_dict["loss_sigma"].item()
+        running_loss["loss_recons"] += loss_dict["loss_recons"].item()
         n_batchs += 1
 
     return {k: v / n_batchs for k, v in running_loss.items()}
@@ -80,7 +82,7 @@ def evaluate(
 ) -> Dict[str, float]:
     model.eval()
     running_loss = {
-        "total": 0.0, "loss_cls": 0.0, "loss_A": 0.0, "loss_mu": 0.0, "loss_sigma": 0.0
+        "total": 0.0, "loss_cls": 0.0, "loss_A": 0.0, "loss_mu": 0.0, "loss_sigma": 0.0, "loss_recons": 0.0
     }
     n_batchs = 0
     
@@ -93,7 +95,8 @@ def evaluate(
                                 lambda_cls=loss_weight.get("loss_cls", 1.0),
                                 lambda_A=loss_weight.get("loss_A", 1.0),
                                 lambda_mu=loss_weight.get("loss_mu", 3.0),
-                                lambda_sigma=loss_weight.get("loss_sigma", 5.0))
+                                lambda_sigma=loss_weight.get("loss_sigma", 5.0),
+                                lambda_recons=loss_weight.get("loss_recons", 5.0))
     
     for batch in dataloader:
         batch = {k: v.to(device) for k, v in batch.items()}
@@ -107,6 +110,7 @@ def evaluate(
             "mu": batch["mu"],
             "sigma": batch["sigma"],
             "mask": batch["mask"].float(),
+            "spectrum": spectrum.squeeze(1),
         }
 
         outputs = model(spectrum)
@@ -118,6 +122,7 @@ def evaluate(
         running_loss["loss_A"] += loss_dict["loss_A"].item()
         running_loss["loss_mu"] += loss_dict["loss_mu"].item()
         running_loss["loss_sigma"] += loss_dict["loss_sigma"].item()
+        running_loss["loss_recons"] += loss_dict["loss_recons"].item()
         n_batchs += 1
     
     return {k: v / n_batchs for k, v in running_loss.items()}
@@ -210,6 +215,7 @@ def main():
         "loss_A": 1.0,
         "loss_mu": 5.0,
         "loss_sigma": 50.0,
+        "loss_recons": 5.0,
         "hungarian_cls": 1.0,
         "hungarian_A": 1.0,
         "hungarian_mu": 5.0,
@@ -341,11 +347,11 @@ def main():
             test_loss[f"s1_{k}"] = v
         
         # record stage2 losses
-        s2_keys = ["total", "loss_cls", "loss_A", "loss_mu", "loss_sigma"]
+        s2_keys = ["total", "loss_cls", "loss_A", "loss_mu", "loss_sigma", "loss_recons"]
         for k in s2_keys:
             test_loss[f"s2_{k}"] = 0.0
 
-        test_str = f"Test Loss (S1): {test_loss_s1['total']:.4f}"
+        test_str = f"Test Loss (S1): {test_loss_s1['total']:.4f} (Cls: {test_loss_s1['loss_cls']:.4f}, A: {test_loss_s1['loss_A']:.4f}, mu: {test_loss_s1['loss_mu']:.4f}, sigma: {test_loss_s1['loss_sigma']:.4f}, Recon: {test_loss_s1['loss_recons']:.4f})"
 
         # monitor stage2 when stage2 is included
         if current_stage2_ratio > 0.0: 
@@ -359,8 +365,8 @@ def main():
                 test_loss[k] = (test_loss_s1[k] * n_test_stage1 + test_loss_s2[k] * n_test_stage2) / total_n
                 
             test_str = (f"Test Loss (Combined): {test_loss['total']:.4f}\n"
-                        f"  - S1: {test_loss_s1['total']:.4f}\n"
-                        f"  - S2: {test_loss_s2['total']:.4f}")
+                        f"  - S1: {test_loss_s1['total']:.4f} (Cls: {test_loss_s1['loss_cls']:.4f}, A: {test_loss_s1['loss_A']:.4f}, mu: {test_loss_s1['loss_mu']:.4f}, sigma: {test_loss_s1['loss_sigma']:.4f}, Recon: {test_loss_s1['loss_recons']:.4f})\n"
+                        f"  - S2: {test_loss_s2['total']:.4f} (Cls: {test_loss_s2['loss_cls']:.4f}, A: {test_loss_s2['loss_A']:.4f}, mu: {test_loss_s2['loss_mu']:.4f}, sigma: {test_loss_s2['loss_sigma']:.4f}, Recon: {test_loss_s2['loss_recons']:.4f})")
         
         # Scheduler Step
         if epoch > warmup_epochs:
@@ -368,11 +374,11 @@ def main():
 
 
         current_lr = optimizer.param_groups[0]['lr']
-        loss_tracker.add_epoch(epoch, train_loss, test_loss, lr=current_lr)
+        loss_tracker.add_epoch(epoch, train_loss, test_loss, lr=current_lr, best_test_loss=best_test_loss)
         print(f"Epoch {epoch}: Current learning rate is {current_lr}")
 
         print(f"Epoch [{epoch}/{num_epochs}], \n"
-              f"Train Loss: {train_loss['total']:.4f} (Cls: {train_loss['loss_cls']:.4f}, A: {train_loss['loss_A']:.4f}, mu: {train_loss['loss_mu']:.4f}, sigma: {train_loss['loss_sigma']:.4f}),\n "
+              f"Train Loss: {train_loss['total']:.4f} (Cls: {train_loss['loss_cls']:.4f}, A: {train_loss['loss_A']:.4f}, mu: {train_loss['loss_mu']:.4f}, sigma: {train_loss['loss_sigma']:.4f}, Recon: {train_loss['loss_recons']:.4f}),\n "
               f"{test_str}")
         
         # Save best model

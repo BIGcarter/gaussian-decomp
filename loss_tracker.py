@@ -7,14 +7,14 @@ class LossTracker:
     def __init__(self, save_path: str = "checkpoints/training_history.json", overwrite: bool = False):
         self.save_path = save_path
         self.train_losses: Dict[str, List[float]] = {
-            "total": [], "loss_cls": [], "loss_A": [], "loss_mu": [], "loss_sigma": []
+            "total": [], "loss_cls": [], "loss_A": [], "loss_mu": [], "loss_sigma": [], "loss_recons": []
         }
         self.test_losses: Dict[str, List[float]] = {
-            "total": [], "loss_cls": [], "loss_A": [], "loss_mu": [], "loss_sigma": [],
+            "total": [], "loss_cls": [], "loss_A": [], "loss_mu": [], "loss_sigma": [], "loss_recons": [],
             # Stage 1 specific
-            "s1_total": [], "s1_loss_cls": [], "s1_loss_A": [], "s1_loss_mu": [], "s1_loss_sigma": [],
+            "s1_total": [], "s1_loss_cls": [], "s1_loss_A": [], "s1_loss_mu": [], "s1_loss_sigma": [], "s1_loss_recons": [],
             # Stage 2 specific
-            "s2_total": [], "s2_loss_cls": [], "s2_loss_A": [], "s2_loss_mu": [], "s2_loss_sigma": []
+            "s2_total": [], "s2_loss_cls": [], "s2_loss_A": [], "s2_loss_mu": [], "s2_loss_sigma": [], "s2_loss_recons": []
         }
         self.learning_rates: List[float] = []
         self.epochs: List[int] = []
@@ -26,7 +26,7 @@ class LossTracker:
         if os.path.exists(save_path):
             self.load()
     
-    def add_epoch(self, epoch: int, train_loss: Dict[str, float], test_loss: Dict[str, float], lr: float = 0.0):
+    def add_epoch(self, epoch: int, train_loss: Dict[str, float], test_loss: Dict[str, float], lr: float = 0.0, best_test_loss: float = None):
         """
         epoch: epoch number
         train_loss: dict with keys 'total', 'loss_cls', 'loss_A', 'loss_mu', 'loss_sigma'
@@ -43,9 +43,13 @@ class LossTracker:
         for key in self.test_losses:
             self.test_losses[key].append(test_loss.get(key, 0.0))
             
-        self.save()  # 实时保存
+        self.save(best_test_loss)  # 实时保存
     
-    def save(self):
+    def save(self, current_best_loss=None):
+        best_loss = current_best_loss
+        if best_loss is None:
+             best_loss = min(self.test_losses["total"]) if self.test_losses["total"] else None
+
         data = {
             "epochs": self.epochs,
             "train_losses": self.train_losses,
@@ -53,7 +57,7 @@ class LossTracker:
             "learning_rates": self.learning_rates,
             "metadata": {
                 "total_epochs": len(self.epochs),
-                "best_test_loss": min(self.test_losses["total"]) if self.test_losses["total"] else None,
+                "best_test_loss": best_loss,
                 "best_epoch": self.epochs[self.test_losses["total"].index(min(self.test_losses["total"]))] if self.test_losses["total"] else None
             }
         }
@@ -87,9 +91,9 @@ class LossTracker:
                 # Check if loaded test_losses has new keys, if not, fill them
                 loaded_test_losses = data.get("test_losses", {})
                 expected_keys = [
-                    "total", "loss_cls", "loss_A", "loss_mu", "loss_sigma",
-                    "s1_total", "s1_loss_cls", "s1_loss_A", "s1_loss_mu", "s1_loss_sigma",
-                    "s2_total", "s2_loss_cls", "s2_loss_A", "s2_loss_mu", "s2_loss_sigma"
+                    "total", "loss_cls", "loss_A", "loss_mu", "loss_sigma", "loss_recons",
+                    "s1_total", "s1_loss_cls", "s1_loss_A", "s1_loss_mu", "s1_loss_sigma", "s1_loss_recons",
+                    "s2_total", "s2_loss_cls", "s2_loss_A", "s2_loss_mu", "s2_loss_sigma", "s2_loss_recons"
                 ]
                 
                 self.test_losses = {}
@@ -137,10 +141,11 @@ class LossTracker:
             ("Amplitude Loss", "loss_A"),
             ("Position (mu) Loss", "loss_mu"),
             ("Width (sigma) Loss", "loss_sigma"),
+            ("Reconstruction Loss", "loss_recons"),
         ]
         
         for i, (title, key) in enumerate(metric_names):
-            plt.subplot(2, 3, i + 1)
+            plt.subplot(2, 4, i + 1)
             
             # Train
             plt.plot(self.epochs, train_losses[key], label='Train', linewidth=1.5)
@@ -171,15 +176,17 @@ class LossTracker:
             plt.ylabel('Loss')
             plt.legend()
             plt.grid(True, alpha=0.3)
+            plt.yscale('log')
             
         # Learning Rate
-        plt.subplot(2, 3, 6)
+        plt.subplot(2, 4, 8)
         plt.plot(self.epochs, self.learning_rates, label='Learning Rate', color='purple')
         plt.title('Learning Rate')
         plt.xlabel('Epoch')
         plt.ylabel('LR')
         plt.legend()
         plt.grid(True, alpha=0.3)
+        plt.yscale('log')
         
         plt.tight_layout()
         plt.savefig(save_plot_path)

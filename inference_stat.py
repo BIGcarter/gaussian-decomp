@@ -201,8 +201,7 @@ def run_inference(
             pred_params = outputs["pred_params"] # B, K, 3
             
             # Get probabilities
-            prob = pred_logits.softmax(-1)
-            p_peak = prob[..., 1] # B, K
+            p_peak = pred_logits.sigmoid().squeeze(-1) # B, K
             
             # Unbind params
             A_pred, mu_pred, sigma_pred = pred_params.unbind(dim=-1)

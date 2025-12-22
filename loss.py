@@ -26,8 +26,9 @@ class HungarianMatch(nn.Module):
         B, K, _ = pred_logits.shape
         indices = []
 
-        prob = pred_logits.softmax(-1)
-        p_peak = prob[..., 1]  # B, K, 1
+        prob = pred_logits.sigmoid()
+        p_peak = prob.squeeze(-1) # B, K
+
         A_pred, mu_pred, sigma_pred = pred_params.unbind(dim=-1) # B, K, 3 -> 3 * [B, K, 1]
 
         for b in range(B):
@@ -97,28 +98,39 @@ class GaussianDecompLoss(nn.Module):
         self.lambda_sigma = lambda_sigma
         self.lambda_recons = lambda_recons
 
-        weight = torch.as_tensor([no_peak_weight, 1.0], dtype=torch.float32)
-        self.register_buffer("cls_weight", weight)
+        # weight = torch.as_tensor([no_peak_weight, 1.0], dtype=torch.float32)
+        # self.register_buffer("cls_weight", weight)
+        self.no_peak_weight = no_peak_weight
+        # Pos_weight for BCE: to balance, if neg_weight is 0.05, we want pos_weight * loss_pos ~= loss_neg * (1/0.05)
+        # Actually we will scale the total loss by no_peak_weight, and set pos_weight = 1/no_peak_weight
+        self.pos_weight = torch.tensor(1.0 / no_peak_weight)
+        self.register_buffer("pos_weight_buffer", self.pos_weight)
 
     def _get_target_classes(self, indices, B, K, device):
-        target_classes = torch.zeros((B, K), dtype=torch.int64, device=device)
+        target_classes = torch.zeros((B, K), dtype=torch.float32, device=device)
         for b, (idx_pred, _) in enumerate(indices):
-            target_classes[b, idx_pred] = 1
-        return target_classes
+            target_classes[b, idx_pred] = 1.0
+        return target_classes.unsqueeze(-1) # B, K, 1
     
     def forward(self, outputs, targets):
         B, K, _ = outputs["pred_logits"].shape
-        pred_logits = outputs["pred_logits"]  # B, K, 2
+        pred_logits = outputs["pred_logits"]  # B, K, 1
         pred_params = outputs["pred_params"]  # B, K, 3
         device = pred_logits.device
         
         indices = self.matcher(pred_logits, pred_params, targets)
         target_classes = self._get_target_classes(indices, B, K, device)
 
-        pred_logits_flat = pred_logits.contiguous().view(-1, 2)    # B*K, 2 
-        target_classes_flat = target_classes.contiguous().view(-1)  # B*K, 
+        pred_logits_flat = pred_logits.contiguous().view(-1)    # B*K
+        target_classes_flat = target_classes.contiguous().view(-1)  # B*K
 
-        loss_cls = F.cross_entropy(pred_logits_flat, target_classes_flat, weight=self.cls_weight.to(device))
+        # loss_cls = F.cross_entropy(pred_logits_flat, target_classes_flat, weight=self.cls_weight.to(device))
+        loss_cls = F.binary_cross_entropy_with_logits(
+            pred_logits_flat, 
+            target_classes_flat, 
+            pos_weight=self.pos_weight_buffer.to(device)
+        )
+        loss_cls = loss_cls * self.no_peak_weight
         
         A_pred, mu_pred, sigma_pred = pred_params.unbind(dim=-1) # B, K, 3 -> 3 * [B, K, 1]
 
@@ -164,15 +176,36 @@ class GaussianDecompLoss(nn.Module):
             loss_sigma = torch.tensor(0.0, device=device)
             loss_reg = torch.tensor(0.0, device=device)
         
+        # --- Reconstruction Loss ---
+        if "spectrum" in targets:
+            target_spectrum = targets["spectrum"] # B, L
+            L = target_spectrum.shape[1]
+            x_grid = torch.linspace(0, 1, L, device=device).view(1, 1, L)
+            
+            # importance score
+            prob = pred_logits.sigmoid() # B, K, 1
+
+            A_p_all = A_pred.unsqueeze(-1)
+            mu_p_all = mu_pred.unsqueeze(-1)
+            sigma_p_all = sigma_pred.unsqueeze(-1)
+            
+            # compute all components
+            comps = gaussian_profile_torch(x_grid, A_p_all, mu_p_all, sigma_p_all)
+            recon_spectrum = (comps * prob).sum(dim=1)            
+            loss_recons = F.mse_loss(recon_spectrum, target_spectrum)
+        else:
+            loss_recons = torch.tensor(0.0, device=device)
+
         loss_dict = {
             "loss_cls": loss_cls * self.lambda_cls,
             "loss_reg": loss_reg,
             "loss_A": loss_A * self.lambda_A,
             "loss_mu": loss_mu * self.lambda_mu,
             "loss_sigma": loss_sigma * self.lambda_sigma,
+            "loss_recons": loss_recons * self.lambda_recons,
         }
 
-        loss = loss_cls * self.lambda_cls + loss_reg
+        loss = loss_cls * self.lambda_cls + loss_reg + loss_recons * self.lambda_recons
         return loss, loss_dict
 
 

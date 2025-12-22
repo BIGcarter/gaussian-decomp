@@ -93,8 +93,10 @@ def run_visualization(
             pred_params = outputs["pred_params"]
             
             # Unbind
-            prob = pred_logits.softmax(-1)
-            p_peak = prob[..., 1] # B, K
+            # prob = pred_logits.softmax(-1)
+            # p_peak = prob[..., 1] # B, K
+            p_peak = pred_logits.sigmoid().squeeze(-1) # B, K
+            
             A_pred, mu_pred, sigma_pred = pred_params.unbind(dim=-1)
             
             # Process samples in this batch

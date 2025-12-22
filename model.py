@@ -128,19 +128,20 @@ class PositionEmbedding1D(nn.Module):
 
 
 class MLP(nn.Module):
-    def __init__(self, input_dim: int, hidden_dim: int, output_dim: int, num_layers: int = 2):
+    def __init__(self, D, output_dim=1, d_ratio=4):
         super().__init__()
-        layers = []
-        dim_in = input_dim
-        for _ in range(num_layers):
-            layers.append(nn.Linear(dim_in, hidden_dim))   
-            layers.append(nn.ReLU(inplace=True))
-            dim_in = hidden_dim
-        layers.append(nn.Linear(dim_in, output_dim))     # input_dim -> hidden_dim -> hidden_dim -> output_dim
-        self.mlp = nn.Sequential(*layers)
-    
+        d = D // d_ratio
+        self.ln = nn.LayerNorm(D)
+        self.down = nn.Linear(D, d)
+        self.up   = nn.Linear(d, D)
+        self.out  = nn.Linear(D, output_dim)
+
     def forward(self, x):
-        return self.mlp(x)
+        h = self.ln(x)  # pre-norm
+        z = F.gelu(self.down(h))
+        h = h + self.up(z)     # residual bottleneck
+        logit = self.out(h)
+        return logit
 
 
 
@@ -495,8 +496,8 @@ class GaussianDETR1D(nn.Module):
         self.query_embed = nn.Embedding(K_max, d_model) # learnable query
 
         # heads
-        self.class_head = MLP(d_model, d_model, 2, num_layers=2)  # (L, B, D) -> (L, B, 2) , peak or no-object
-        self.param_head = MLP(d_model, d_model, 3, num_layers=2)  # (L, B, D) -> (L, B, 3) , (A, mu, sigma)
+        self.class_head = MLP(d_model, output_dim=1, d_ratio=4)  # (L, B, D) -> (L, B, 1) , peak prob (sigmoid)
+        self.param_head = MLP(d_model, output_dim=3, d_ratio=2)  # (L, B, D) -> (L, B, 3) , (A, mu, sigma)
         
         self._init_heads()
 
@@ -504,19 +505,14 @@ class GaussianDETR1D(nn.Module):
         prior_prob = 0.01
         bias_value = -math.log((1 - prior_prob) / prior_prob)
         
-        # class_head is MLP, last layer is self.class_head.mlp[-1]
-        nn.init.constant_(self.class_head.mlp[-1].bias, 0.0)
-        # bias = [0, bias_value] -> score for class 1 is bias_value relative to class 0
-        self.class_head.mlp[-1].bias.data = torch.tensor([0.0, bias_value])
-
-        # Init param head bias
-        nn.init.constant_(self.param_head.mlp[-1].bias, 0.0)
+        nn.init.constant_(self.class_head.out.bias, bias_value)
+        nn.init.constant_(self.param_head.out.bias, 0.0)
         
         bias_A = math.log(math.exp(0.1) - 1)
         bias_mu = 0.0
         bias_sigma = math.log(math.exp(0.01) - 1)
         
-        self.param_head.mlp[-1].bias.data = torch.tensor([bias_A, bias_mu, bias_sigma])
+        self.param_head.out.bias.data = torch.tensor([bias_A, bias_mu, bias_sigma])
 
     def backbone(self, x):
         x = self.stem(x)    # 1xL -> 32xL

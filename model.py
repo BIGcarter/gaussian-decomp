@@ -90,21 +90,6 @@ class ResidualBlock1D(nn.Module):
         out = self.act2(out)
         return out 
 
-# class PositionalEncoding1D(nn.Module):
-#     def __init__(self, d_model, max_len = 1024):
-#         super().__init__()
-#         pe = torch.zeros(max_len, d_model) # (L, d_model)
-#         position = torch.arange(0, max_len, dtype=torch.float32).unsqueeze(1)
-#         div_term = torch.exp(
-#             torch.arange(0, d_model, 2, dtype=torch.float32) * (-math.log(10000) / d_model)   # exp(2i/d*(-log(10000)))=1/(10000^(2i/d))
-#         )
-#         pe[:, 0::2] = torch.sin(position * div_term)
-#         pe[:, 1::2] = torch.cos(position * div_term)
-#         self.register_buffer('pe', pe)  # untrainable parameter
-    
-#     def forward(self, x):
-#         L, _, D = x.shape   # order in [L, B, D]
-#         return x + self.pe[:L, :D].unsqueeze(1)  # L, 1, D
 
 class PositionEmbedding1D(nn.Module):
     def __init__(self, d_model:int = 128, temperature = 10000):
@@ -436,7 +421,7 @@ class GaussianDETR1D(nn.Module):
         # stem
         self.stem = nn.Sequential(      
             nn.Conv1d(1, 32, kernel_size = 7, stride = 1, padding = 3, bias = False),  # 1xL -> 32xL
-            nn.GroupNorm(32, 32),
+            nn.GroupNorm(8, 32),
             nn.ReLU(inplace=True),
         )
 
@@ -476,11 +461,9 @@ class GaussianDETR1D(nn.Module):
         )
 
         # positional embedding
-        # self.pos_encoder = PositionalEncoding1D(d_model, max_len) #
         self.pos_embed = PositionEmbedding1D(d_model)
         
         # transformer  
-
         args = argparse.Namespace(
             d_model = d_model,
             nhead = nhead,

@@ -1,4 +1,5 @@
 
+from json import decoder
 import torch
 import numpy as np
 import matplotlib.pyplot as plt
@@ -12,7 +13,9 @@ def plot_sample_comparison(
     gt_components,
     pred_components,
     reconstructed_pred,
-    save_path
+    save_path,
+    chi2=None,
+    min_snr=None
 ):
     """
     Plot GT and Prediction comparison for a single sample.
@@ -29,10 +32,18 @@ def plot_sample_comparison(
     
     # Plot GT Components
     colors = ['#e41a1c', '#377eb8', '#4daf4a', '#984ea3', '#ff7f00', '#ffff33']
+    
+    gt_sum = np.zeros_like(x)
     for i, comp in enumerate(gt_components):
         plt.plot(x, comp, color=colors[i % len(colors)], linestyle='--', 
                  linewidth=1.5, label=f'GT Comp {i+1}')
+        gt_sum += comp
+
+    # Plot GT Sum
+    if len(gt_components) > 0:
+        plt.plot(x, gt_sum, color='blue', linestyle=':', linewidth=2.0, alpha=0.6, label='GT Sum')
         
+    plt.title("Ground Truth")
     plt.legend(loc='upper right', fontsize='small', framealpha=0.8)
     plt.xticks([]) # Hide x labels for top plot
     plt.ylabel('Intensity')
@@ -52,6 +63,28 @@ def plot_sample_comparison(
     plt.plot(x, reconstructed_pred, color='black', linestyle=':', 
              linewidth=2.0, label='Pred Recon')
              
+    # Plot Residuals
+    residuals = original_spectrum - reconstructed_pred
+    offset = -0.1  # Shift down slightly to avoid overlap with 0 line
+    plt.scatter(x, residuals + offset, color='gray', s=2, alpha=0.5, label='Residuals (Offset)')
+    plt.axhline(y=offset, color='gray', linestyle='--', linewidth=0.5, alpha=0.5)
+             
+    title_str = "Prediction"
+    # if chi2 is not None:
+        # title_str += f" | Chi2: {chi2:.4f}"
+    
+    # Add text box with metrics
+    text_str = ""
+    if min_snr is not None:
+        text_str += f"Min SNR: {min_snr:.2f}\n"
+    if chi2 is not None:
+        text_str += f"Chi2: {chi2:.4f}"
+        
+    if text_str:
+        props = dict(boxstyle='round', facecolor='wheat', alpha=0.5)
+        plt.text(0.02, 0.95, text_str.strip(), transform=plt.gca().transAxes, fontsize=10,
+                 verticalalignment='top', bbox=props)
+    plt.title(title_str)
     plt.legend(loc='upper right', fontsize='small', framealpha=0.8)
     plt.xlabel('Frequency Channel')
     plt.ylabel('Intensity')
@@ -140,6 +173,22 @@ def run_visualization(
                 else:
                     recon = np.zeros_like(x.cpu().numpy())
                 
+                # Calculate SNR (Approximate)
+                # SNR = A / sigma_noise, assuming sigma_noise ~ 0.015 from sim_data generation (or estimate from residuals?)
+                # For now, let's use the amplitude A directly as a proxy if noise is constant, 
+                # or better: we don't have true noise level here easily without passing it.
+                # Assuming noise std is roughly 0.015 based on typical setups, or we can just show min A.
+                # Let's show min A as requested "min SNR" implies we know noise. 
+                # If we assume noise=0.015, SNR = A/0.015.
+                noise_std = batch["noise"][i].item() if "noise" in batch else 0.015
+                min_snr = batch["min_snr"][i].item() if "min_snr" in batch else (np.min(gt_A) / noise_std if len(gt_A) > 0 else 0.0)
+
+                # Calculate Chi2
+                # Chi2 = sum((obs - model)^2 / sigma^2) / (N - k)
+                # Here we simplify to reduced Chi2 or just sum of squared residuals normalized by noise
+                residuals = spectrum[i, 0].cpu().numpy() - recon
+                chi2 = np.sum((residuals / noise_std)**2) / len(x) # Reduced Chi2 approx (dof ~ N)
+
                 # Plot
                 save_path = f"{save_dir}/vis_batch{batch_idx}_sample{i}.png"
                 plot_sample_comparison(
@@ -147,7 +196,9 @@ def run_visualization(
                     gt_components=gt_comps,
                     pred_components=pred_comps,
                     reconstructed_pred=recon,
-                    save_path=save_path
+                    save_path=save_path,
+                    chi2=chi2,
+                    min_snr=min_snr
                 )
                 
                 samples_plotted += 1
@@ -171,7 +222,7 @@ if __name__ == "__main__":
         print(f"Checkpoint {args.checkpoint} not found!")
         exit(1)
         
-    model = GaussianDETR1D(K_max=10).to(device)
+    model = GaussianDETR1D(K_max=12, num_decoder_layers=6).to(device)
     ckpt = torch.load(args.checkpoint, map_location=device)
     model.load_state_dict(ckpt["model_state_dict"])
     

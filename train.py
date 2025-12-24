@@ -7,6 +7,7 @@ import torch.nn as nn
 import numpy as np
 import matplotlib.pyplot as plt 
 import argparse
+from typing import Dict
 
 from model import GaussianDETR1D
 from utils import GaussianDataset
@@ -140,10 +141,10 @@ def main():
         return 
 
     batch_size = 32
-    num_epochs = 600 
+    num_epochs = 1000 
     lr = 5e-6
     warmup_epochs = 40
-    k_max = 10
+    k_max = 12
     n_chan = 512
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
@@ -195,7 +196,7 @@ def main():
     n_test_stage1 = len(test_set_stage1)
     n_test_stage2 = len(test_set_stage2)
 
-    model = GaussianDETR1D(K_max=k_max, dropout=0.1).to(device)
+    model = GaussianDETR1D(K_max=k_max, dropout=0.1, num_encoder_layers=4, num_decoder_layers=6).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=1e-4)
     
     # Learning Rate decreases when validation loss plateaus
@@ -270,7 +271,9 @@ def main():
     current_stage2_ratio = weight_stage2_total[0]
     if start_epoch > 150: current_stage2_ratio = weight_stage2_total[1]
     if start_epoch > 300: current_stage2_ratio = weight_stage2_total[2]
-    if start_epoch > 450: current_stage2_ratio = weight_stage2_total[3]
+    if start_epoch > 450: 
+        steps = (start_epoch - 451) // 10 + 1
+        current_stage2_ratio = min(0.5 + 0.05 * steps, 0.8)
     
     train_loader = get_weighted_dataloader(current_stage2_ratio, batch_size)
     print(f"Initialized DataLoader with Stage 2 ratio: {current_stage2_ratio}")
@@ -286,50 +289,62 @@ def main():
                 param_group['lr'] = warmup_lr
 
         # Update DataLoader at specific epochs
-        if epoch in [151, 301, 451]:
-            if epoch == 151:
-                ratio = weight_stage2_total[1]
-            elif epoch == 301:
-                ratio = weight_stage2_total[2]
-            elif epoch == 451:
-                ratio = weight_stage2_total[3]
-                
+        ratio = None
+        reset_training = False
+
+        if epoch == 151:
+            ratio = weight_stage2_total[1]
+            reset_training = True
+        elif epoch == 301:
+            ratio = weight_stage2_total[2]
+            reset_training = True
+        elif epoch >= 451 and (epoch - 451) % 10 == 0:
+            steps = (epoch - 451) // 10 + 1
+            ratio = 0.5 + 0.05 * steps
+            if ratio > 0.9: ratio = 0.9
+            
+            if epoch == 451:
+                reset_training = True
+
+        if ratio is not None and abs(ratio - current_stage2_ratio) > 1e-6:
             print(f"Epoch {epoch}: Updating DataLoader with Stage 2 ratio {ratio}...")
             current_stage2_ratio = ratio
             
             # Save checkpoint before transition
-            ckpt_path_transition = f"checkpoints/model_epoch_{epoch-1}.pth"
-            print(f"Saving transition model to {ckpt_path_transition}...")
-            torch.save(
-                {
-                    "model_state_dict": model.state_dict(),
-                    "optimizer_state_dict": optimizer.state_dict(),
-                    "scheduler_state_dict": scheduler.state_dict(),
-                    "epoch": epoch-1,
-                },
-                ckpt_path_transition
-            )
+            if reset_training:
+                ckpt_path_transition = f"checkpoints/model_epoch_{epoch-1}.pth"
+                print(f"Saving transition model to {ckpt_path_transition}...")
+                torch.save(
+                    {
+                        "model_state_dict": model.state_dict(),
+                        "optimizer_state_dict": optimizer.state_dict(),
+                        "scheduler_state_dict": scheduler.state_dict(),
+                        "epoch": epoch-1,
+                    },
+                    ckpt_path_transition
+                )
 
             train_loader = get_weighted_dataloader(ratio, batch_size)
             
-            # Reset best_test_loss at every curriculum transition
-            print(f"New curriculum phase (Stage 2 ratio: {ratio}). Resetting best_test_loss...")
-            best_test_loss = float("inf")
-            
-            # Reset Learning Rate and Scheduler
-            print(f"Resetting learning rate to {lr} and clearing scheduler state...")
-            for param_group in optimizer.param_groups:
-                param_group['lr'] = lr
-            
-            # Re-initialize scheduler to reset its internal state (cooldown, best, etc.)
-            scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-                optimizer, 
-                mode='min', 
-                factor=0.7, 
-                patience=20, 
-                min_lr=1e-8,
-                cooldown=10,
-            )
+            if reset_training:
+                # Reset best_test_loss at every curriculum transition
+                print(f"New curriculum phase (Stage 2 ratio: {ratio}). Resetting best_test_loss...")
+                best_test_loss = float("inf")
+                
+                # Reset Learning Rate and Scheduler
+                print(f"Resetting learning rate to {lr} and clearing scheduler state...")
+                for param_group in optimizer.param_groups:
+                    param_group['lr'] = lr
+                
+                # Re-initialize scheduler to reset its internal state (cooldown, best, etc.)
+                scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+                    optimizer, 
+                    mode='min', 
+                    factor=0.7, 
+                    patience=20, 
+                    min_lr=1e-8,
+                    cooldown=10,
+                )
 
         train_loss = train_one_epoch(model, train_loader, optimizer, device, x_grid, loss_weight)
         if epoch == 1:

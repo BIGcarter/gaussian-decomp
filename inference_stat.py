@@ -5,7 +5,7 @@ import seaborn as sns
 from pathlib import Path
 from torch.utils.data import DataLoader
 from scipy.optimize import linear_sum_assignment
-from sklearn.metrics import confusion_matrix
+from sklearn.metrics import confusion_matrix, accuracy_score, precision_recall_fscore_support
 # import pandas as pd
 
 from model import GaussianDETR1D
@@ -16,7 +16,7 @@ import time
 def load_model(checkpoint_path: str, in_chs: int = 1, k_max: int = 6, device: torch.device = torch.device("cpu")):
     """Load trained model from checkpoint"""
     # Note: GaussianDETR1D hardcodes in_chs=1 in its stem, so we don't pass it.
-    model = GaussianDETR1D(K_max=k_max).to(device)
+    model = GaussianDETR1D(K_max=k_max, num_decoder_layers=6).to(device)
     
     checkpoint = torch.load(checkpoint_path, map_location=device)
     model.load_state_dict(checkpoint["model_state_dict"])
@@ -48,15 +48,15 @@ def plot_kde_comparison(
         'sigma': (0.0, 0.1) # Adjusted based on typical values
     }
     
-    plt.figure(figsize=(18, 6))
+    plt.figure(figsize=(18, 12))
     
     for i, param in enumerate(params):
-        plt.subplot(1, 3, i+1)
+        # --- Top Row: Scatter Plot ---
+        plt.subplot(2, 3, i+1)
         
         preds = np.array(matched_preds[param])
         gts = np.array(matched_gts[param])
         
-
         #  reconstruct the mask 
         mask_A = np.array(matched_gts['A']) < 0.99
         
@@ -68,13 +68,16 @@ def plot_kde_comparison(
             print(f"Warning: No points left after filtering A < 0.95 for {param}")
             continue
 
-        # Calculate MSE for this parameter
-        mse = np.mean((preds - gts)**2)
+        # Calculate metrics
+        mae = np.mean(np.abs(preds - gts))
+        bias = np.mean(preds - gts)
+        scatter = np.std(preds - gts)
         
-        # Create hexbin plot (more efficient for large N than KDE scatter)
-        # Or seaborn kdeplot
-        # sns.kdeplot(x=gts, y=preds, cmap="Blues", fill=True, thresh=0.05)
-        # Using hexbin for clearer density visualization
+        # NMAD
+        residuals = preds - gts
+        median_res = np.median(residuals)
+        nmad = 1.4826 * np.median(np.abs(residuals - median_res))
+        
         plt.hexbin(gts, preds, gridsize=50, cmap='Blues', mincnt=1, vmin=0, vmax=100)
         
         # Plot 1:1 line
@@ -84,12 +87,44 @@ def plot_kde_comparison(
         
         plt.xlabel(f'Ground Truth {param}')
         plt.ylabel(f'Predicted {param}')
-        plt.title(f'{param} Comparison (MSE: {mse:.6f})')
-        # plt.grid(True, alpha=0.3)
+        plt.title(f'{param}\nMAE: {mae:.2e}, Bias: {bias:.2e}\nScatter: {scatter:.2e}, NMAD: {nmad:.2e}')
         
         # Adjust limits if needed
-        # plt.xlim(param_ranges[param])
-        # plt.ylim(param_ranges[param])
+        if i==2:
+            plt.xlim([0,0.04])
+            plt.ylim([0,0.04])
+            
+        # --- Bottom Row: Percentage Deviation Histogram ---
+        plt.subplot(2, 3, i+4)
+    
+        
+        if param == 'mu':
+             pct_diff = (preds - gts) / (gts + 1e-6) * 100
+        elif param == 'A':
+             pct_diff = (preds - gts) / (gts + 1e-6) * 100
+        elif param == 'sigma':
+             pct_diff = (preds - gts) / (gts + 1e-6) * 100
+             
+        # Filter extreme outliers for better visualization
+        pct_diff_filtered = pct_diff # Show all, let histogram handle bins
+        
+        # Calculate stats for histogram
+        mean_diff = np.mean(pct_diff_filtered)
+        median_diff = np.median(pct_diff_filtered)
+        p16 = np.percentile(pct_diff_filtered, 16)
+        p84 = np.percentile(pct_diff_filtered, 84)
+        
+        plt.hist(pct_diff_filtered, bins=50, range=(-50, 50), color='skyblue', edgecolor='black', alpha=0.7)
+        plt.axvline(0, color='r', linestyle='--', linewidth=1.5)
+        plt.axvline(mean_diff, color='orange', linestyle='-', linewidth=1.5, label=f'Mean: {mean_diff:.2f}%')
+        plt.axvline(median_diff, color='green', linestyle='-', linewidth=1.5, label=f'Median: {median_diff:.2f}%')
+        plt.axvspan(p16, p84, color='gray', alpha=0.2, label=f'1$\sigma$: [{p16:.2f}%, {p84:.2f}%]')
+        
+        plt.xlabel(f'{param} Percentage Deviation (%)')
+        plt.ylabel('Count')
+        plt.title(f'{param} Deviation Distribution')
+        plt.legend(fontsize='small')
+        plt.grid(True, alpha=0.3)
         
     plt.tight_layout()
     save_path = f"{save_dir}/parameter_comparison_kde.png"
@@ -110,14 +145,17 @@ def plot_confusion_matrix(
         print("No data for confusion matrix.")
         return
 
-    max_count = max(max(pred_counts), max(gt_counts))
-    labels = list(range(max_count + 1))
+    # Filter out empty classes from GT
+    # unique_gt = sorted(list(set(gt_counts)))
     
-    cm = confusion_matrix(gt_counts, pred_counts, labels=labels)
+    # User requested 0-6 classes
+    valid_labels = [0, 1, 2, 3, 4, 5, 6]
+    
+    cm = confusion_matrix(gt_counts, pred_counts, labels=valid_labels)
     
     plt.figure(figsize=(8, 8))
     sns.heatmap(cm, annot=True, fmt='d', cmap='Blues', 
-                xticklabels=labels, yticklabels=labels, cbar=False)
+                xticklabels=valid_labels, yticklabels=valid_labels, cbar=False)
     
     plt.xlabel('Predicted Component Count')
     plt.ylabel('GT Component Count')
@@ -254,6 +292,42 @@ def run_inference(
     
     # 2. Confusion Matrix for Counts
     plot_confusion_matrix(pred_counts, gt_counts, save_dir)
+
+    # 3. Calculate and Print Metrics for Counts
+    # Filter for non-empty GT classes
+    unique_gt = sorted(list(set(gt_counts)))
+    
+    # We calculate metrics using all data, but specify labels=unique_gt to ignore classes not in GT
+    # This effectively calculates precision/recall/f1 only for the classes that exist in GT.
+    # Note: For precision, if a class is in GT but never predicted, precision is 0. 
+    # If a class is NOT in GT but predicted (FP), it won't be in the average if we limit labels.
+    
+    accuracy = accuracy_score(gt_counts, pred_counts)
+    precision, recall, f1, _ = precision_recall_fscore_support(
+        gt_counts, 
+        pred_counts, 
+        labels=unique_gt, 
+        average='macro', 
+        zero_division=0
+    )
+    
+    print("\n" + "="*40)
+    print("Component Count Estimation Metrics (Non-empty GT classes only)")
+    print(f"Classes evaluated: {unique_gt}")
+    print("="*40)
+    print(f"Accuracy:  {accuracy:.4f}")
+    print(f"Precision: {precision:.4f} (Macro)")
+    print(f"Recall:    {recall:.4f} (Macro)")
+    print(f"F1 Score:  {f1:.4f} (Macro)")
+    print("="*40 + "\n")
+    
+    # Save metrics to text file
+    with open(f"{save_dir}/metrics.txt", "w") as f:
+        f.write("Component Count Estimation Metrics\n")
+        f.write(f"Accuracy:  {accuracy:.4f}\n")
+        f.write(f"Precision: {precision:.4f} (Macro)\n")
+        f.write(f"Recall:    {recall:.4f} (Macro)\n")
+        f.write(f"F1 Score:  {f1:.4f} (Macro)\n")
     
     print("Inference analysis completed.")
 
@@ -282,7 +356,7 @@ if __name__ == "__main__":
             exit(1)
     
     # Load model
-    model = load_model(checkpoint_path,k_max=10, device=device)
+    model = load_model(checkpoint_path,k_max=12, device=device)
     
     # Load test data
     # test_set_path = "./sim_data/stage1_test_5k_noblending.npz"

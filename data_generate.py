@@ -8,8 +8,6 @@ from scipy.optimize import curve_fit
 
 
 
-
-
 def generate_stage1_dataset(
     num_sample: int,
     n_chan: int = 512,
@@ -710,8 +708,6 @@ if __name__ == "__main__":
             seed=5661412,
             data_config = config_stage1,
         )
-        # Standardize keys for Stage 1 to match expectations if needed
-        # But for now, we just save what we have.
         
     elif args.stage == "stage2":
         print(f"Generating Stage 2 data... ({args.num_sample} samples)")

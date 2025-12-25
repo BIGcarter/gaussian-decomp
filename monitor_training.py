@@ -174,7 +174,7 @@ def monitor_training(json_path: str, interval: int = 5, plot_path: str = "monito
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Monitor training history from JSON log.")
-    parser.add_argument("--path", type=str, default="gaussian_decomp/checkpoints/training_history_debug.json", 
+    parser.add_argument("--path", type=str, default="checkpoints/training_history_debug.json", 
                         help="Path to the training history JSON file.")
     parser.add_argument("--interval", type=int, default=5, help="Refresh interval in seconds.")
     parser.add_argument("--plot_path", type=str, default="monitor_plot.png", help="Path to save the plot.")

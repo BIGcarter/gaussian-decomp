@@ -173,19 +173,10 @@ def run_visualization(
                 else:
                     recon = np.zeros_like(x.cpu().numpy())
                 
-                # Calculate SNR (Approximate)
-                # SNR = A / sigma_noise, assuming sigma_noise ~ 0.015 from sim_data generation (or estimate from residuals?)
-                # For now, let's use the amplitude A directly as a proxy if noise is constant, 
-                # or better: we don't have true noise level here easily without passing it.
-                # Assuming noise std is roughly 0.015 based on typical setups, or we can just show min A.
-                # Let's show min A as requested "min SNR" implies we know noise. 
-                # If we assume noise=0.015, SNR = A/0.015.
                 noise_std = batch["noise"][i].item() if "noise" in batch else 0.015
                 min_snr = batch["min_snr"][i].item() if "min_snr" in batch else (np.min(gt_A) / noise_std if len(gt_A) > 0 else 0.0)
 
                 # Calculate Chi2
-                # Chi2 = sum((obs - model)^2 / sigma^2) / (N - k)
-                # Here we simplify to reduced Chi2 or just sum of squared residuals normalized by noise
                 residuals = spectrum[i, 0].cpu().numpy() - recon
                 chi2 = np.sum((residuals / noise_std)**2) / len(x) # Reduced Chi2 approx (dof ~ N)
 

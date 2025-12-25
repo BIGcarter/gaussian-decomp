@@ -45,8 +45,6 @@ def check_dataset_stats(name, path):
     }
 
 def main():
-    # Adjusted paths to be relative to where the script is likely run or absolute
-    # Assuming running from project root:
     train_path = "gaussian_decomp/sim_data/stage1_dataset_50k.npz"
     test_path = "gaussian_decomp/sim_data/stage1_dataset_testing_5k.npz"
     

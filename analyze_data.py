@@ -20,20 +20,11 @@ def analyze_dataset(file_path):
     print(f"Total samples: {n_samples}")
     
     # 1. Component Count Distribution (K)
-    # (Removed individual plot saving)
     
-    # Filter active components using mask
     active_A = A[mask]
     active_mu = mu[mask]
     active_sigma = sigma[mask]
     
-    # 2. Parameter Distributions (A, mu, sigma)
-    # (Removed individual plot saving)
-    
-    # 3. SNR Distribution
-    # (Removed individual plot saving)
-    
-    # 4. Peak Separation Analysis
     separations = []
     
     print("Calculating peak separations...")
@@ -66,48 +57,47 @@ def analyze_dataset(file_path):
 
     separations = np.array(separations)
 
-    # --- Create Unified Plot ---
     fig = plt.figure(figsize=(20, 12))
     gs = fig.add_gridspec(2, 4)
 
-    # 1. Component Count (K) - Top Left
+    # Component Count (K) 
     ax1 = fig.add_subplot(gs[0, 0])
     sns.histplot(K, discrete=True, stat='probability', ax=ax1, color='skyblue')
     ax1.set_title('Distribution of Component Counts (K)')
     ax1.set_xlabel('Number of Components')
     ax1.set_ylabel('Probability')
 
-    # 2. Amplitude (A) - Top Middle-Left
+    # Amplitude (A) 
     ax2 = fig.add_subplot(gs[0, 1])
     sns.histplot(active_A, ax=ax2, kde=True, bins=50, color='orange')
     ax2.set_title('Amplitude (A) Distribution')
     ax2.set_xlabel('A')
 
-    # 3. Position (mu) - Top Middle-Right
+    # Position (mu)
     ax3 = fig.add_subplot(gs[0, 2])
     sns.histplot(active_mu, ax=ax3, kde=True, bins=50, color='purple')
     ax3.set_title('Position (mu) Distribution')
     ax3.set_xlabel('mu (normalized)')
 
-    # 4. Width (sigma) - Top Right
+    # width (sigma)
     ax4 = fig.add_subplot(gs[0, 3])
     sns.histplot(active_sigma, ax=ax4, kde=True, bins=50, color='teal')
     ax4.set_title('Width (sigma) Distribution')
     ax4.set_xlabel('sigma (normalized)')
 
-    # 5. Max SNR - Bottom Left
+    # Max SNR
     ax5 = fig.add_subplot(gs[1, 0])
     sns.histplot(max_snr, ax=ax5, kde=True, bins=50, color='green')
     ax5.set_title('Max SNR Distribution')
     ax5.set_xlabel('SNR')
 
-    # 6. Min SNR - Bottom Middle-Left
+    # Min SNR
     ax6 = fig.add_subplot(gs[1, 1])
     sns.histplot(min_snr, ax=ax6, kde=True, bins=50, color='red')
     ax6.set_title('Min SNR Distribution')
     ax6.set_xlabel('SNR')
 
-    # 7. Peak Separation - Bottom Right (spanning 2 columns)
+    # Peak Separation
     ax7 = fig.add_subplot(gs[1, 2:])
     sns.histplot(separations, kde=True, bins=100, ax=ax7, color='gray')
     ax7.set_title('Peak Separation Distribution (units of larger sigma)')

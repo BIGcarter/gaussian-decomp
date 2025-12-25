@@ -695,8 +695,8 @@ if __name__ == "__main__":
             "A_min": 0.1,
             "A_max": 1.0,
             "mu_k": 1,
-            "sep_k": 4,
-            "edge_k": 10,
+            "sep_k": 3,
+            "edge_k": 5,
             "sigma_min": 5.0 / 2.355,
             "sigma_max": 40.0 / 2.355,
             "minsnr_min": 3.0,
@@ -706,8 +706,8 @@ if __name__ == "__main__":
         spectra, param = generate_stage1_dataset(
             num_sample=args.num_sample,
             n_chan=512,
-            k_max=6,
-            seed=5132,
+            k_max=9,
+            seed=5661412,
             data_config = config_stage1,
         )
         # Standardize keys for Stage 1 to match expectations if needed

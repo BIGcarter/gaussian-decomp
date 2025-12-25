@@ -144,12 +144,9 @@ def plot_confusion_matrix(
     if not pred_counts or not gt_counts:
         print("No data for confusion matrix.")
         return
-
-    # Filter out empty classes from GT
-    # unique_gt = sorted(list(set(gt_counts)))
     
     # User requested 0-6 classes
-    valid_labels = [0, 1, 2, 3, 4, 5, 6]
+    valid_labels = [0, 1, 2, 3, 4, 5, 6,7,8,9,10]
     
     cm = confusion_matrix(gt_counts, pred_counts, labels=valid_labels)
     
@@ -180,8 +177,6 @@ def match_predictions_to_gt(
     if N == 0 or M == 0:
         return [], []
     
-    # Calculate cost matrix (L1 distance on params)
-    # Weights for different parameters can be tuned
     w_A = 1.0
     w_mu = 5.0
     w_sigma = 1.0
@@ -200,7 +195,6 @@ def match_predictions_to_gt(
     
     for r, c in zip(row_ind, col_ind):
         # Optional: Add threshold check here if we want to filter bad matches
-        # if cost_matrix[r, c] < cost_threshold:
         matched_p_indices.append(r)
         matched_g_indices.append(c)
             
@@ -284,23 +278,17 @@ def run_inference(
     # Generate Plots
     print("Generating plots...")
     
-    # 1. KDE Plots for Parameters
+    # KDE Plots for Parameters
     if len(matched_preds_flat['A']) > 0:
         plot_kde_comparison(matched_preds_flat, matched_gts_flat, save_dir)
     else:
         print("No matched components found for KDE plot.")
     
-    # 2. Confusion Matrix for Counts
+    # Confusion Matrix for Counts
     plot_confusion_matrix(pred_counts, gt_counts, save_dir)
 
-    # 3. Calculate and Print Metrics for Counts
     # Filter for non-empty GT classes
     unique_gt = sorted(list(set(gt_counts)))
-    
-    # We calculate metrics using all data, but specify labels=unique_gt to ignore classes not in GT
-    # This effectively calculates precision/recall/f1 only for the classes that exist in GT.
-    # Note: For precision, if a class is in GT but never predicted, precision is 0. 
-    # If a class is NOT in GT but predicted (FP), it won't be in the average if we limit labels.
     
     accuracy = accuracy_score(gt_counts, pred_counts)
     precision, recall, f1, _ = precision_recall_fscore_support(

@@ -248,8 +248,6 @@ def generate_stage2_dataset_parallel(
         
         print(f"Generating batch of {batch_to_gen} candidates (Need {needed} more)...")
         
-        # Use return_as="generator" to yield results as they complete
-        # This requires joblib >= 1.0.0
         results_gen = Parallel(n_jobs=n_jobs, return_as="generator")(
             delayed(generate_single_sample_stage2)(
                 seed_offset=current_seed_offset + i,

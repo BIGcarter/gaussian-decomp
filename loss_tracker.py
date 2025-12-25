@@ -122,7 +122,7 @@ class LossTracker:
             print("No data to plot.")
             return
 
-        plt.figure(figsize=(24, 18))
+        plt.figure(figsize=(24, 24))
         
         # Define plot configuration
         # Row 1: Combined Metrics
@@ -138,20 +138,22 @@ class LossTracker:
         metric_names = [
             ("Total Loss", "total"),
             ("Classification Loss", "loss_cls"),
+            ("Reconstruction Loss", "loss_recons"),
             ("Amplitude Loss", "loss_A"),
             ("Position (mu) Loss", "loss_mu"),
             ("Width (sigma) Loss", "loss_sigma"),
-            ("Reconstruction Loss", "loss_recons"),
         ]
         
         for i, (title, key) in enumerate(metric_names):
-            plt.subplot(2, 4, i + 1)
+            plt.subplot(3, 3, i + 1)
             
             # Train
-            plt.plot(self.epochs, train_losses[key], label='Train', linewidth=1.5)
+            if key in train_losses:
+                plt.plot(self.epochs, train_losses[key], label='Train', linewidth=1.5)
             
             # Test Combined
-            plt.plot(self.epochs, test_losses[key], label='Test (Combined)', linewidth=1.5)
+            if key in test_losses:
+                plt.plot(self.epochs, test_losses[key], label='Test (Combined)', linewidth=1.5)
             
             # Test S1 (dashed)
             s1_key = f"s1_{key}"
@@ -179,7 +181,7 @@ class LossTracker:
             plt.yscale('log')
             
         # Learning Rate
-        plt.subplot(2, 4, 8)
+        plt.subplot(3, 3, 7)
         plt.plot(self.epochs, self.learning_rates, label='Learning Rate', color='purple')
         plt.title('Learning Rate')
         plt.xlabel('Epoch')

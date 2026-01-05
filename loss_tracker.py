@@ -7,7 +7,8 @@ class LossTracker:
     def __init__(self, save_path: str = "checkpoints/training_history.json", overwrite: bool = False):
         self.save_path = save_path
         self.train_losses: Dict[str, List[float]] = {
-            "total": [], "loss_cls": [], "loss_A": [], "loss_mu": [], "loss_sigma": [], "loss_recons": []
+            "total": [], "loss_cls": [], "loss_A": [], "loss_mu": [], "loss_sigma": [], "loss_recons": [],
+            "loss_sparsity": [], "loss_entropy": []
         }
         self.test_losses: Dict[str, List[float]] = {
             "total": [], "loss_cls": [], "loss_A": [], "loss_mu": [], "loss_sigma": [], "loss_recons": [],
@@ -76,7 +77,8 @@ class LossTracker:
                 # Reset if old format keys are found
                 if "mse" in train_losses:
                      self.train_losses = {
-                        "total": [], "loss_cls": [], "loss_A": [], "loss_mu": [], "loss_sigma": []
+                        "total": [], "loss_cls": [], "loss_A": [], "loss_mu": [], "loss_sigma": [],
+                        "loss_sparsity": [], "loss_entropy": []
                     }
                      self.test_losses = {
                         "total": [], "loss_cls": [], "loss_A": [], "loss_mu": [], "loss_sigma": [],
@@ -172,6 +174,13 @@ class LossTracker:
                  mask_s2 = s2_data > 1e-9
                  if np.any(mask_s2):
                       plt.plot(np.array(self.epochs)[mask_s2], s2_data[mask_s2], label='Test S2', linestyle=':', alpha=0.7)
+
+            # Add Entropy and L1 Regularization to "Total Loss" plot
+            if key == "total":
+                if "loss_entropy" in train_losses:
+                    plt.plot(self.epochs, train_losses["loss_entropy"], label='Entropy Reg', linestyle='--', color='green', alpha=0.6)
+                if "loss_sparsity" in train_losses:
+                    plt.plot(self.epochs, train_losses["loss_sparsity"], label='L1 Reg', linestyle='--', color='red', alpha=0.6)
 
             plt.title(title)
             plt.xlabel('Epoch')

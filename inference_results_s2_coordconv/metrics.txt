@@ -1,0 +1,5 @@
+Component Count Estimation Metrics
+Accuracy:  0.9310
+Precision: 0.9495 (Macro)
+Recall:    0.8671 (Macro)
+F1 Score:  0.8988 (Macro)

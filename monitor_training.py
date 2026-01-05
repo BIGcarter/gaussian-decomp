@@ -31,6 +31,8 @@ def plot_history(data, save_path):
         ("Amplitude Loss", "loss_A"),
         ("Position (mu) Loss", "loss_mu"),
         ("Width (sigma) Loss", "loss_sigma"),
+        ("Entropy Loss", "loss_entropy"),
+        ("Sparsity (L1) Loss", "loss_sparsity"),
     ]
     
     for i, (title, key) in enumerate(metric_names):
@@ -65,6 +67,13 @@ def plot_history(data, save_path):
                 valid_data = s2_data[mask_s2]
                 plt.plot(valid_epochs, valid_data, label='Test S2', linestyle=':', alpha=0.7)
 
+        # Add Entropy and L1 Regularization to "Total Loss" plot
+        # if key == "total":
+        #     if "loss_entropy" in train_losses and train_losses["loss_entropy"]:
+        #         plt.plot(epochs, train_losses["loss_entropy"], label='Entropy Reg', linestyle='--', color='green', alpha=0.6)
+        #     if "loss_sparsity" in train_losses and train_losses["loss_sparsity"]:
+        #         plt.plot(epochs, train_losses["loss_sparsity"], label='L1 Reg', linestyle='--', color='red', alpha=0.6)
+
         plt.title(title)
         plt.xlabel('Epoch')
         plt.ylabel('Loss (Log Scale)')
@@ -73,7 +82,7 @@ def plot_history(data, save_path):
         plt.grid(True, alpha=0.3, which="both", ls="-")
         
     # Plot learning rate
-    plt.subplot(3, 3, 7)
+    plt.subplot(3, 3, 9)
     if learning_rates:
         plt.plot(epochs, learning_rates, label='Learning Rate', color='purple', linewidth=2)
     plt.title("Learning Rate")
@@ -138,6 +147,8 @@ def monitor_training(json_path: str, interval: int = 5, plot_path: str = "monito
                 t_mu = train_losses.get("loss_mu", [])[-1]
                 t_sigma = train_losses.get("loss_sigma", [])[-1]
                 t_recon = train_losses.get("loss_recons", [])[-1]
+                t_entropy = train_losses.get("loss_entropy", [])[-1] if "loss_entropy" in train_losses else 0.0
+                t_sparsity = train_losses.get("loss_sparsity", [])[-1] if "loss_sparsity" in train_losses else 0.0
                 
                 v_total = test_losses.get("total", [])[-1]
                 v_cls = test_losses.get("loss_cls", [])[-1]
@@ -153,6 +164,7 @@ def monitor_training(json_path: str, interval: int = 5, plot_path: str = "monito
                 
                 print(f"[{now}] Epoch {current_epoch}:")
                 print(f"  Train Loss: {t_total:.4f} (Cls: {t_cls:.4f}, Recon: {t_recon:.4f} [A: {t_A:.4f}, mu: {t_mu:.4f}, sigma: {t_sigma:.4f}])")
+                print(f"  Reg Losses: Entropy: {t_entropy:.4f}, Sparsity: {t_sparsity:.4f}")
                 print(f"  Test Loss : {v_total:.4f} (Cls: {v_cls:.4f})")
                 print(f"  LR: {lr:.2e} | Best Test Loss: {best_loss:.4f} (Epoch {best_epoch})")
                 

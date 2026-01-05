@@ -14,22 +14,33 @@ class ResidualBlock1D(nn.Module):
         in_channels: int,
         out_channels: int,
         stride: int = 1,
+        dilation: int = 1,
         use_bn: bool = True,
         use_attn: str = None,
         reduction: int = 16,
         spectral_kernel_size: int = 7,
-        ):
+    ):
+
         super().__init__()
+        
         self.expansion = 1
-        bias = not use_bn
+        # bias = not use_bn  
+        bias = True
+        # I use Groupnorm here, no need for disable bias
+
+        padding = dilation
+
+        if stride > 1 and dilation > 1:
+            raise ValueError("stride>1 and dilation>1 should not be used together.")
 
         self.conv1 = nn.Conv1d(
             in_channels,
             out_channels,
             kernel_size=3,
-            padding=1,
+            padding=padding,
             stride=stride,
             bias=bias,
+            dilation=dilation,
         )
         self.bn1 = nn.GroupNorm(min(32, out_channels), out_channels) if use_bn else nn.Identity()
         self.act1 = nn.ReLU(inplace=True)
@@ -38,9 +49,10 @@ class ResidualBlock1D(nn.Module):
             out_channels,
             out_channels * self.expansion,
             kernel_size=3,
-            padding=1,
+            padding=padding,
             stride=1,
             bias=bias,
+            dilation=dilation,
         )
         out_c2 = out_channels * self.expansion
         self.bn2 = nn.GroupNorm(min(32, out_c2), out_c2) if use_bn else nn.Identity()
@@ -418,9 +430,11 @@ class GaussianDETR1D(nn.Module):
         self.K_max = K_max
         self.d_model = d_model
 
-        # stem
+
+        # stem  
+        # channel number: original 1 , add CoordConv 2, add CoordConv+SigmaConv 3
         self.stem = nn.Sequential(      
-            nn.Conv1d(1, 32, kernel_size = 7, stride = 1, padding = 3, bias = False),  # 1xL -> 32xL
+            nn.Conv1d(1, 32, kernel_size = 7, stride = 1, padding = 3, bias = False),  # 2xL -> 32xL (1 spectral + 1 coord)
             nn.GroupNorm(8, 32),
             nn.ReLU(inplace=True),
         )
@@ -433,11 +447,19 @@ class GaussianDETR1D(nn.Module):
         )
 
         # downsampling1: 64xL -> 128xL/2
+        
         self.down1 = nn.Sequential(
             nn.Conv1d(64, 128, kernel_size = 3, stride = 2, padding = 1, bias = False),
             nn.GroupNorm(32, 128),
             nn.ReLU(inplace=True),
         )
+
+        ## exp: no downsampling, set strude =`1, but dilation = 2`
+        # self.down1 = nn.Sequential(
+        #     nn.Conv1d(64, 128, kernel_size = 3, stride = 1, dilation = 2, padding = 1, bias = True),
+        #     nn.GroupNorm(32, 128),
+        #     nn.ReLU(inplace=True),
+        # )
 
         # stage 2: no downsampling, 128xL/2 -> 128xL/2
         self.stage2 = nn.Sequential(
@@ -452,6 +474,14 @@ class GaussianDETR1D(nn.Module):
             nn.GroupNorm(32, 128),
             nn.ReLU(inplace=True),
         )
+
+        ## exp: no downsampling, set strude =`1, but dilation = 4
+        # self.down2 = nn.Sequential(
+        #     nn.Conv1d(128, 128, kernel_size = 3, stride = 1, dilation = 4, padding = 1, bias = True),
+        #     nn.GroupNorm(32, 128),
+        #     nn.ReLU(inplace=True),
+        # )
+
 
         # stage 3: no downsampling, 128*L/4 -> 128*L/4
         self.stage3 = nn.Sequential(
@@ -507,7 +537,28 @@ class GaussianDETR1D(nn.Module):
         return x
     
     def forward(self, x):
-        # B, C, L = x.shape
+        B, C, L = x.shape
+        ###==========================================================
+        ### Organizing Input features 
+        ###==========================================================
+        # add CoordConv and SigmaConv feature channels
+
+        # 1. baseline
+        # do nothing
+
+        grid = torch.linspace(0, 1, L, device=x.device, dtype=x.dtype)
+        grid = grid.view(1, 1, L).expand(B, 1, L)
+        sigma_grid = grid**2
+        
+        # 2. CoordConv
+        # x = torch.cat([x, grid], dim=1)
+
+        # 3. CoordConv + sigmaconv
+        # x = torch.cat([x, grid, sigma_grid], dim=1)
+
+        ###==========================================================
+
+
         feat = self.backbone(x)
         B, C_enc, L_enc = feat.shape
 

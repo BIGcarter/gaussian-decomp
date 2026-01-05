@@ -7,6 +7,35 @@ from pathlib import Path
 from torch.utils.data import DataLoader
 from model import GaussianDETR1D
 from utils import GaussianDataset
+import os
+import importlib.util
+
+def load_model(checkpoint_path: str, in_chs: int = 1, k_max: int = 6, device: torch.device = torch.device("cpu")):
+    """Load trained model from checkpoint"""
+    # Note: GaussianDETR1D hardcodes in_chs=1 in its stem, so we don't pass it.
+    
+    # Try to load model architecture from snapshot
+    ckpt_dir = os.path.dirname(checkpoint_path)
+    arch_path = os.path.join(ckpt_dir, "model_arch.py")
+    
+    if os.path.exists(arch_path):
+        print(f"Loading model architecture from snapshot: {arch_path}")
+        spec = importlib.util.spec_from_file_location("dynamic_model", arch_path)
+        dynamic_model_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(dynamic_model_module)
+        GaussianDETR1D_CLS = dynamic_model_module.GaussianDETR1D
+    else:
+        print("Snapshot not found, using current model.py")
+        GaussianDETR1D_CLS = GaussianDETR1D
+
+    model = GaussianDETR1D_CLS(K_max=k_max, num_decoder_layers=6).to(device)
+    
+    checkpoint = torch.load(checkpoint_path, map_location=device)
+    model.load_state_dict(checkpoint["model_state_dict"])
+    model.eval()
+    
+    return model
+
 
 def plot_sample_comparison(
     original_spectrum,
@@ -213,9 +242,8 @@ if __name__ == "__main__":
         print(f"Checkpoint {args.checkpoint} not found!")
         exit(1)
         
-    model = GaussianDETR1D(K_max=12, num_decoder_layers=6).to(device)
-    ckpt = torch.load(args.checkpoint, map_location=device)
-    model.load_state_dict(ckpt["model_state_dict"])
+    model = load_model(args.checkpoint, k_max=12, device=device)
+
     
     # Load Data
     dataset = GaussianDataset(args.data)

@@ -13,10 +13,29 @@ from utils import GaussianDataset, gaussian_profile_torch
 
 import time 
 
+import shutil
+import os 
+import importlib.util
+
 def load_model(checkpoint_path: str, in_chs: int = 1, k_max: int = 6, device: torch.device = torch.device("cpu")):
     """Load trained model from checkpoint"""
     # Note: GaussianDETR1D hardcodes in_chs=1 in its stem, so we don't pass it.
-    model = GaussianDETR1D(K_max=k_max, num_decoder_layers=6).to(device)
+    
+    # Try to load model architecture from snapshot
+    ckpt_dir = os.path.dirname(checkpoint_path)
+    arch_path = os.path.join(ckpt_dir, "model_arch.py")
+    
+    if os.path.exists(arch_path):
+        print(f"Loading model architecture from snapshot: {arch_path}")
+        spec = importlib.util.spec_from_file_location("dynamic_model", arch_path)
+        dynamic_model_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(dynamic_model_module)
+        GaussianDETR1D_CLS = dynamic_model_module.GaussianDETR1D
+    else:
+        print("Snapshot not found, using current model.py")
+        GaussianDETR1D_CLS = GaussianDETR1D
+
+    model = GaussianDETR1D_CLS(K_max=k_max, num_decoder_layers=6).to(device)
     
     checkpoint = torch.load(checkpoint_path, map_location=device)
     model.load_state_dict(checkpoint["model_state_dict"])
@@ -94,35 +113,33 @@ def plot_kde_comparison(
             plt.xlim([0,0.04])
             plt.ylim([0,0.04])
             
-        # --- Bottom Row: Percentage Deviation Histogram ---
+        # --- Bottom Row: Error Histogram (Absolute) ---
         plt.subplot(2, 3, i+4)
     
-        
-        if param == 'mu':
-             pct_diff = (preds - gts) / (gts + 1e-6) * 100
-        elif param == 'A':
-             pct_diff = (preds - gts) / (gts + 1e-6) * 100
-        elif param == 'sigma':
-             pct_diff = (preds - gts) / (gts + 1e-6) * 100
-             
-        # Filter extreme outliers for better visualization
-        pct_diff_filtered = pct_diff # Show all, let histogram handle bins
+        diff = preds - gts
         
         # Calculate stats for histogram
-        mean_diff = np.mean(pct_diff_filtered)
-        median_diff = np.median(pct_diff_filtered)
-        p16 = np.percentile(pct_diff_filtered, 16)
-        p84 = np.percentile(pct_diff_filtered, 84)
+        mean_diff = np.mean(diff)
+        median_diff = np.median(diff)
+        p16 = np.percentile(diff, 16)
+        p84 = np.percentile(diff, 84)
         
-        plt.hist(pct_diff_filtered, bins=50, range=(-50, 50), color='skyblue', edgecolor='black', alpha=0.7)
+        # Determine range automatically or fix it?
+        # Let's use a symmetric range covering 99% of data
+        max_abs_diff = np.percentile(np.abs(diff), 99)
+        if max_abs_diff == 0: max_abs_diff = 0.1 # Fallback
+        
+        bins = 50
+        plt.hist(diff, bins=bins, range=(-max_abs_diff, max_abs_diff), color='skyblue', edgecolor='black', alpha=0.7)
+        
         plt.axvline(0, color='r', linestyle='--', linewidth=1.5)
-        plt.axvline(mean_diff, color='orange', linestyle='-', linewidth=1.5, label=f'Mean: {mean_diff:.2f}%')
-        plt.axvline(median_diff, color='green', linestyle='-', linewidth=1.5, label=f'Median: {median_diff:.2f}%')
-        plt.axvspan(p16, p84, color='gray', alpha=0.2, label=f'1$\sigma$: [{p16:.2f}%, {p84:.2f}%]')
+        plt.axvline(mean_diff, color='orange', linestyle='-', linewidth=1.5, label=f'Mean: {mean_diff:.2e}')
+        plt.axvline(median_diff, color='green', linestyle='-', linewidth=1.5, label=f'Median: {median_diff:.2e}')
+        plt.axvspan(p16, p84, color='gray', alpha=0.2, label=f'1$\sigma$: [{p16:.2e}, {p84:.2e}]')
         
-        plt.xlabel(f'{param} Percentage Deviation (%)')
+        plt.xlabel(f'{param} Error (Pred - GT)')
         plt.ylabel('Count')
-        plt.title(f'{param} Deviation Distribution')
+        plt.title(f'{param} Error Distribution')
         plt.legend(fontsize='small')
         plt.grid(True, alpha=0.3)
         
@@ -322,7 +339,7 @@ def run_inference(
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model", type=str, default="checkpoints/best_model.pth", help="Path to the model checkpoint")
+    parser.add_argument("--checkpoint", type=str, default="checkpoints/best_model.pth", help="Path to the model checkpoint")
     parser.add_argument("--data", type=str, default=None, help="Path to the test data file")
     args = parser.parse_args()
 
@@ -330,7 +347,7 @@ if __name__ == "__main__":
     print(f"Using device: {device}")
     
     # Checkpoint path - change this to your model path
-    checkpoint_path = args.model
+    checkpoint_path = args.checkpoint
     
     if not Path(checkpoint_path).exists():
         print(f"Checkpoint not found: {checkpoint_path}")

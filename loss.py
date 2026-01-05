@@ -31,6 +31,8 @@ class HungarianMatch(nn.Module):
 
         A_pred, mu_pred, sigma_pred = pred_params.unbind(dim=-1) # B, K, 3 -> 3 * [B, K, 1]
 
+        C_cls = -p_peak.unsqueeze(2)  # B, K, 1
+
         for b in range(B):
             tgt_A_all = targets["A"][b]  # K, 
             tgt_mu_all = targets["mu"][b]  
@@ -89,6 +91,8 @@ class GaussianDecompLoss(nn.Module):
         lambda_mu: float = 5.0,
         lambda_sigma: float = 1.0,
         lambda_recons: float = 1.0, # reconstruction loss weight (TBD. whether to use it.)
+        lambda_sparsity: float = 0.001,
+        lambda_entropy: float = 0.01,
     ):
         super().__init__()
         self.matcher = matcher
@@ -97,6 +101,8 @@ class GaussianDecompLoss(nn.Module):
         self.lambda_mu = lambda_mu
         self.lambda_sigma = lambda_sigma
         self.lambda_recons = lambda_recons
+        self.lambda_sparsity = lambda_sparsity
+        self.lambda_entropy = lambda_entropy
 
         # weight = torch.as_tensor([no_peak_weight, 1.0], dtype=torch.float32)
         # self.register_buffer("cls_weight", weight)
@@ -196,6 +202,18 @@ class GaussianDecompLoss(nn.Module):
         else:
             loss_recons = torch.tensor(0.0, device=device)
 
+        # --- Sparsity and Entropy Regularization ---
+        prob = pred_logits.sigmoid() # B, K, 1
+        
+        # L1 Sparsity: encourage sparsity
+        loss_sparsity = prob.mean()
+
+        # Entropy Regularization: encourage certainty (0 or 1)
+        eps = 1e-6
+        p_safe = prob.clamp(eps, 1 - eps)
+        entropy = -p_safe * torch.log(p_safe) - (1 - p_safe) * torch.log(1 - p_safe)
+        loss_entropy = entropy.mean()
+
         loss_dict = {
             "loss_cls": loss_cls * self.lambda_cls,
             "loss_reg": loss_reg,
@@ -203,9 +221,17 @@ class GaussianDecompLoss(nn.Module):
             "loss_mu": loss_mu * self.lambda_mu,
             "loss_sigma": loss_sigma * self.lambda_sigma,
             "loss_recons": loss_recons * self.lambda_recons,
+            "loss_sparsity": loss_sparsity * self.lambda_sparsity,
+            "loss_entropy": loss_entropy * self.lambda_entropy,
         }
 
-        loss = loss_cls * self.lambda_cls + loss_reg + loss_recons * self.lambda_recons
+        loss = (
+            loss_cls * self.lambda_cls 
+            + loss_reg 
+            + loss_recons * self.lambda_recons
+            + loss_sparsity * self.lambda_sparsity
+            + loss_entropy * self.lambda_entropy
+        )
         return loss, loss_dict
 
 

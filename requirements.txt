@@ -1,0 +1,21 @@
+# Core dependencies
+torch>=2.0.0
+numpy
+matplotlib
+scipy
+seaborn
+pandas
+scikit-learn
+joblib
+
+# Optional / Tooling
+tqdm
+argparse
+typing
+pathlib
+multiprocessing
+json
+math
+time
+sys
+os

@@ -9,7 +9,8 @@
 The backbone processes the input 1D signal (B, 1, L) into high-level features (B, 128, L/4).
 *   **Stem**:
     *   Conv1d (k=7, s=1, p=3) -> GroupNorm -> ReLU
-    *   Transforms input channels: 1 -> 32
+    *   **CoordConv & SigmaConv**: Concatenates coordinate grid `x` ($[0, 1]$) and squared coordinate grid `x^2`.
+    *   Transforms input channels: 3 (1 spectral + 1 coord + 1 sigma_coord) -> 32
     *   Maintains sequence length: L -> L
 *   **Stage 1**:
     *   3 x `ResidualBlock1D` (32 -> 64 channels)

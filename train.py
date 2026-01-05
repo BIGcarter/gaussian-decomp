@@ -1,3 +1,4 @@
+import shutil
 import os
 from time import time_ns 
 import time
@@ -10,9 +11,10 @@ import argparse
 from typing import Dict
 
 from model import GaussianDETR1D
-from utils import GaussianDataset
+from utils import GaussianDataset, GaussianDatasetGPU
 from loss import HungarianMatch, GaussianDecompLoss
 from loss_tracker import LossTracker
+
 
 def train_one_epoch(
     model: nn.Module,
@@ -24,7 +26,8 @@ def train_one_epoch(
 ) -> Dict[str, float]:
     model.train()
     running_loss = {
-        "total": 0.0, "loss_cls": 0.0, "loss_A": 0.0, "loss_mu": 0.0, "loss_sigma": 0.0, "loss_recons": 0.0
+        "total": 0.0, "loss_cls": 0.0, "loss_A": 0.0, "loss_mu": 0.0, 
+        "loss_sigma": 0.0, "loss_recons": 0.0, "loss_sparsity": 0.0, "loss_entropy": 0.0
     }
     n_batchs = 0
     matcher = HungarianMatch(cost_class=loss_weight.get("hungarian_cls", 1.0), 
@@ -37,7 +40,9 @@ def train_one_epoch(
                                 lambda_A=loss_weight.get("loss_A", 1.0),
                                 lambda_mu=loss_weight.get("loss_mu", 3.0),
                                 lambda_sigma=loss_weight.get("loss_sigma", 5.0),
-                                lambda_recons=loss_weight.get("loss_recons", 5.0))
+                                lambda_recons=loss_weight.get("loss_recons", 5.0),
+                                lambda_sparsity=loss_weight.get("loss_sparsity", 0.001),
+                                lambda_entropy=loss_weight.get("loss_entropy", 0.01))
 
     for batch in dataloader:
         # Move all tensors in the batch to the device
@@ -69,6 +74,8 @@ def train_one_epoch(
         running_loss["loss_mu"] += loss_dict["loss_mu"].item()
         running_loss["loss_sigma"] += loss_dict["loss_sigma"].item()
         running_loss["loss_recons"] += loss_dict["loss_recons"].item()
+        running_loss["loss_sparsity"] += loss_dict["loss_sparsity"].item()
+        running_loss["loss_entropy"] += loss_dict["loss_entropy"].item()
         n_batchs += 1
 
     return {k: v / n_batchs for k, v in running_loss.items()}
@@ -97,7 +104,9 @@ def evaluate(
                                 lambda_A=loss_weight.get("loss_A", 1.0),
                                 lambda_mu=loss_weight.get("loss_mu", 3.0),
                                 lambda_sigma=loss_weight.get("loss_sigma", 5.0),
-                                lambda_recons=loss_weight.get("loss_recons", 5.0))
+                                lambda_recons=loss_weight.get("loss_recons", 5.0),
+                                lambda_sparsity=loss_weight.get("loss_sparsity", 0.001),
+                                lambda_entropy=loss_weight.get("loss_entropy", 0.01))
     
     for batch in dataloader:
         batch = {k: v.to(device) for k, v in batch.items()}
@@ -140,8 +149,8 @@ def main():
         print(f"Warning: --add_epochs specified without --resume. Script terminated.")
         return 
 
-    batch_size = 32
-    num_epochs = 1000 
+    batch_size = 64
+    num_epochs = 850
     lr = 5e-6
     warmup_epochs = 40
     k_max = 12
@@ -149,10 +158,11 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
 
-    train_set_stage1_path = "./sim_data/stage1_50k_noblending.npz"
-    train_set_stage2_path = "./sim_data/stage2_20k_blending.npz"
 
+
+    train_set_stage1_path = "./sim_data/stage1_50k_noblending.npz"
     test_set_stage1_path = "./sim_data/stage1_test_5k_noblending.npz"
+    train_set_stage2_path = "./sim_data/stage2_20k_blending.npz"
     test_set_stage2_path = "./sim_data/stage2_test_5k_blending.npz"
 
     train_set_stage1 = GaussianDataset(train_set_stage1_path)
@@ -160,8 +170,18 @@ def main():
     test_set_stage1 = GaussianDataset(test_set_stage1_path)
     test_set_stage2 = GaussianDataset(test_set_stage2_path)
     train_set_concat = ConcatDataset([train_set_stage1, train_set_stage2])
+    
+    # Use GPU Dataset for faster training (no good)
+    # train_set_stage1 = GaussianDatasetGPU(train_set_stage1_path, device)
+    # train_set_stage2 = GaussianDatasetGPU(train_set_stage2_path, device)
+    # test_set_stage1 = GaussianDatasetGPU(test_set_stage1_path, device)
+    # test_set_stage2 = GaussianDatasetGPU(test_set_stage2_path, device)
+    # train_set_concat = ConcatDataset([train_set_stage1, train_set_stage2])
+
 
     n_stage1, n_stage2 = len(train_set_stage1), len(train_set_stage2)
+    print(f"Number of samples in stage 1: {n_stage1}")
+    print(f"Number of samples in stage 2: {n_stage2}")
 
     def get_weighted_dataloader(stage2_ratio, batch_size):
         # modify dataloader and sampler during training
@@ -177,7 +197,7 @@ def main():
                 
         sampler = WeightedRandomSampler(
             weights=weights, 
-            num_samples=1500*batch_size, 
+            num_samples=50000,   # Fixed samples per epoch to 50k
             replacement=True
         )
         
@@ -185,13 +205,16 @@ def main():
             train_set_concat, 
             batch_size=batch_size, 
             sampler=sampler,
+            num_workers=8,
+            pin_memory=True,
+            persistent_workers=True,
         )
         return loader
 
     assert train_set_stage1.n_chan == n_chan
 
-    test_loader_stage1 = DataLoader(test_set_stage1, batch_size=batch_size, shuffle=False)
-    test_loader_stage2 = DataLoader(test_set_stage2, batch_size=batch_size, shuffle=False)
+    test_loader_stage1 = DataLoader(test_set_stage1, batch_size=64, shuffle=False)
+    test_loader_stage2 = DataLoader(test_set_stage2, batch_size=64, shuffle=False)
     
     n_test_stage1 = len(test_set_stage1)
     n_test_stage2 = len(test_set_stage2)
@@ -203,7 +226,7 @@ def main():
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, 
         mode='min', 
-        factor=0.7, 
+        factor=0.5, 
         patience=20, 
         min_lr=1e-8,
         cooldown=10,
@@ -215,12 +238,14 @@ def main():
         "loss_cls": 10.0,
         "loss_A": 1.0,
         "loss_mu": 5.0,
-        "loss_sigma": 50.0,
+        "loss_sigma": 5.0,
         "loss_recons": 5.0,
         "hungarian_cls": 1.0,
         "hungarian_A": 1.0,
         "hungarian_mu": 5.0,
         "hungarian_sigma": 1.0,
+        "loss_sparsity": 0.0,
+        "loss_entropy": 0.0,
     }
     print(f"Loss weights: {loss_weight}")
 
@@ -232,6 +257,7 @@ def main():
     )
     
     os.makedirs("checkpoints", exist_ok=True)
+    shutil.copy("model.py", os.path.join("checkpoints", "model_arch.py"))
     
     start_epoch = 1
     if args.resume:
@@ -393,7 +419,8 @@ def main():
         print(f"Epoch {epoch}: Current learning rate is {current_lr}")
 
         print(f"Epoch [{epoch}/{num_epochs}], \n"
-              f"Train Loss: {train_loss['total']:.4f} (Cls: {train_loss['loss_cls']:.4f}, A: {train_loss['loss_A']:.4f}, mu: {train_loss['loss_mu']:.4f}, sigma: {train_loss['loss_sigma']:.4f}, Recon: {train_loss['loss_recons']:.4f}),\n "
+              f"Train Loss: {train_loss['total']:.4f} (Cls: {train_loss['loss_cls']:.4f}, A: {train_loss['loss_A']:.4f}, mu: {train_loss['loss_mu']:.4f}, sigma: {train_loss['loss_sigma']:.4f}, Recon: {train_loss['loss_recons']:.4f})\n "
+              f"Reg Loss: Entropy: {train_loss['loss_entropy']:.4f}, Sparsity: {train_loss['loss_sparsity']:.4f}\n"
               f"{test_str}")
         
         # Save best model

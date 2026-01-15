@@ -12,7 +12,9 @@ from typing import Dict
 
 from model import GaussianDETR1D
 from utils import GaussianDataset, GaussianDatasetGPU
-from loss import HungarianMatch, GaussianDecompLoss
+# from loss import HungarianMatch, GaussianDecompLoss
+from loss_optimized import HungarianMatchOptimized as HungarianMatch
+from loss_optimized import GaussianDecompLossOptimized as GaussianDecompLoss
 from loss_tracker import LossTracker
 
 
@@ -36,6 +38,7 @@ def train_one_epoch(
                              cost_sigma=loss_weight.get("hungarian_sigma", 1.0))
                              
     losser = GaussianDecompLoss(matcher, 
+                                no_peak_weight = 0.5,    # 1.7: I increase the weight of no peak to 0.5
                                 lambda_cls=loss_weight.get("loss_cls", 1.0),
                                 lambda_A=loss_weight.get("loss_A", 1.0),
                                 lambda_mu=loss_weight.get("loss_mu", 3.0),
@@ -160,15 +163,17 @@ def main():
 
 
 
-    train_set_stage1_path = "./sim_data/stage1_50k_noblending.npz"
-    test_set_stage1_path = "./sim_data/stage1_test_5k_noblending.npz"
+    # train_set_stage1_path = "./sim_data/stage1_50k_noblending.npz"
+    # test_set_stage1_path = "./sim_data/stage1_test_5k_noblending.npz"
+    train_set_stage1_path = "./sim_data/stage1_train_k9.npz"
+    test_set_stage1_path = "./sim_data/stage1_test_k9.npz"
     train_set_stage2_path = "./sim_data/stage2_20k_blending.npz"
     test_set_stage2_path = "./sim_data/stage2_test_5k_blending.npz"
 
-    train_set_stage1 = GaussianDataset(train_set_stage1_path)
-    train_set_stage2 = GaussianDataset(train_set_stage2_path)
-    test_set_stage1 = GaussianDataset(test_set_stage1_path)
-    test_set_stage2 = GaussianDataset(test_set_stage2_path)
+    train_set_stage1 = GaussianDataset(train_set_stage1_path, fixed_k=k_max)
+    train_set_stage2 = GaussianDataset(train_set_stage2_path, fixed_k=k_max)
+    test_set_stage1 = GaussianDataset(test_set_stage1_path, fixed_k=k_max)
+    test_set_stage2 = GaussianDataset(test_set_stage2_path, fixed_k=k_max)
     train_set_concat = ConcatDataset([train_set_stage1, train_set_stage2])
     
     # Use GPU Dataset for faster training (no good)
@@ -208,6 +213,7 @@ def main():
             num_workers=8,
             pin_memory=True,
             persistent_workers=True,
+            drop_last=True,
         )
         return loader
 
@@ -219,7 +225,9 @@ def main():
     n_test_stage1 = len(test_set_stage1)
     n_test_stage2 = len(test_set_stage2)
 
-    model = GaussianDETR1D(K_max=k_max, dropout=0.1, num_encoder_layers=4, num_decoder_layers=6).to(device)
+    # model = GaussianDETR1D(K_max=k_max, dropout=0.1, num_encoder_layers=4, num_decoder_layers=6).to(device)  # default 
+    model = GaussianDETR1D(K_max=k_max, dropout=0.1, num_encoder_layers=6, num_decoder_layers=6).to(device)  # default is 4, 6
+    # model = torch.compile(model)
     optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=1e-4)
     
     # Learning Rate decreases when validation loss plateaus
@@ -239,6 +247,7 @@ def main():
         "loss_A": 1.0,
         "loss_mu": 5.0,
         "loss_sigma": 5.0,
+        "loss_reg": 1.0,
         "loss_recons": 5.0,
         "hungarian_cls": 1.0,
         "hungarian_A": 1.0,
@@ -373,10 +382,13 @@ def main():
                 )
 
         train_loss = train_one_epoch(model, train_loader, optimizer, device, x_grid, loss_weight)
+        
+        # Measure epoch time
         if epoch == 1:
-            time_end = time.time()
-            print(f"First epoch training time: {time_end - time_start:.4f} seconds")
-            print(f"Total training time would be {num_epochs * (time_end - time_start) / 60:.4f} minutes")
+            time_end = time.time() # Already captured in epoch_end_time
+            epoch_duration = time_end - time_start
+            print(f"First epoch training time: {time_end - time_start:.4f} seconds") # Already printed above
+            print(f"Total training time estimated: {num_epochs * epoch_duration / 60:.4f} minutes")
         
         # always monitor stage1 performance
         test_loss_s1 = evaluate(model, test_loader_stage1, device, x_grid, loss_weight)

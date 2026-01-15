@@ -22,6 +22,48 @@ def gaussian_profile_torch(
 ) -> torch.Tensor:
     return A * torch.exp(-(v - mu)**2 / (2 * (sigma**2 + eps)))
 
+def calculate_overlap_ratio(
+    mu: np.ndarray,
+    sigma: np.ndarray,
+    mask: np.ndarray = None
+) -> float:
+    """
+    Calculate the maximum pairwise overlap ratio for a set of Gaussian components.
+    Overlap between i and j is approximated by: exp(- (mu_i - mu_j)^2 / (2 * (sigma_i^2 + sigma_j^2)))
+    
+    Args:
+        mu: [K] array of positions
+        sigma: [K] array of widths
+        mask: [K] boolean mask of active components (optional)
+        
+    Returns:
+        float: Maximum overlap ratio (0.0 to 1.0). Returns 0.0 if K < 2.
+    """
+    if mask is not None:
+        mu = mu[mask]
+        sigma = sigma[mask]
+    
+    K = len(mu)
+    if K < 2:
+        return 0.0
+    
+    max_overlap = 0.0
+    # Vectorized computation of pairwise differences
+    # mu_diff: (K, K)
+    mu_diff = mu[:, None] - mu[None, :]
+    # sigma_sq_sum: (K, K)
+    sigma_sq_sum = sigma[:, None]**2 + sigma[None, :]**2
+    
+    # Calculate overlap matrix
+    # Avoid division by zero (though sigma should be positive)
+    overlap_matrix = np.exp(- (mu_diff**2) / (2 * sigma_sq_sum + 1e-9))
+    
+    # Fill diagonal with 0 to ignore self-overlap
+    np.fill_diagonal(overlap_matrix, 0.0)
+    
+    return float(np.max(overlap_matrix))
+
+
 def log_uniform(
     low: float,
     high: float,
@@ -37,7 +79,7 @@ def log_uniform(
 
 class GaussianDataset(Dataset):
     # dataset combines stage1 and stage2 data
-    def __init__(self, data_file: str):
+    def __init__(self, data_file: str, fixed_k: int = None):
         super().__init__()
         data = np.load(data_file)
         
@@ -50,6 +92,19 @@ class GaussianDataset(Dataset):
         self.mu = torch.from_numpy(data["mu"]).float()
         self.sigma = torch.from_numpy(data["sigma"]).float()
         self.mask = torch.from_numpy(data["mask"]).bool()
+        
+        current_k = self.A.shape[1]
+        if fixed_k is not None and fixed_k > current_k:
+            # Pad parameters
+            pad_size = fixed_k - current_k
+            self.A = torch.cat([self.A, torch.zeros(len(self.A), pad_size)], dim=1)
+            self.mu = torch.cat([self.mu, torch.zeros(len(self.mu), pad_size)], dim=1)
+            self.sigma = torch.cat([self.sigma, torch.ones(len(self.sigma), pad_size)], dim=1) # sigma padding with 1 (arbitrary, but safer)
+            self.mask = torch.cat([self.mask, torch.zeros(len(self.mask), pad_size, dtype=torch.bool)], dim=1)
+            self.k_max = fixed_k
+        else:
+            self.k_max = current_k
+
         if "K_true" in data:
             self.K = torch.from_numpy(data["K_true"]).long()
         elif "K" in data:
@@ -65,6 +120,15 @@ class GaussianDataset(Dataset):
             self.mu_sim = torch.from_numpy(data["mu_sim"]).float()
             self.sigma_sim = torch.from_numpy(data["sigma_sim"]).float()
             self.mask_sim = torch.from_numpy(data["mask_sim"]).bool()
+            
+            # Pad Sim params if needed
+            current_k_sim = self.A_sim.shape[1]
+            if fixed_k is not None and fixed_k > current_k_sim:
+                pad_size = fixed_k - current_k_sim
+                self.A_sim = torch.cat([self.A_sim, torch.zeros(len(self.A_sim), pad_size)], dim=1)
+                self.mu_sim = torch.cat([self.mu_sim, torch.zeros(len(self.mu_sim), pad_size)], dim=1)
+                self.sigma_sim = torch.cat([self.sigma_sim, torch.ones(len(self.sigma_sim), pad_size)], dim=1)
+                self.mask_sim = torch.cat([self.mask_sim, torch.zeros(len(self.mask_sim), pad_size, dtype=torch.bool)], dim=1)
         else:
             # Fallback for old data or Stage 1 where Sim = Target
             self.A_sim = self.A
@@ -76,6 +140,7 @@ class GaussianDataset(Dataset):
              self.K_sim = torch.from_numpy(data["K_sim"]).long()
         else:
              self.K_sim = self.K
+
 
         # Noise and SNR information
         self.noise = torch.from_numpy(data["noise"]).float()
@@ -128,7 +193,7 @@ class GaussianDataset(Dataset):
 class GaussianDatasetGPU(Dataset):
     # dataset combines stage1 and stage2 data
     # Pre-loads all data to GPU for faster training
-    def __init__(self, data_file: str, device: torch.device):
+    def __init__(self, data_file: str, device: torch.device, fixed_k: int = None):
         super().__init__()
         print(f"Loading {data_file} to {device}...")
         data = np.load(data_file)
@@ -142,6 +207,19 @@ class GaussianDatasetGPU(Dataset):
         self.mu = torch.from_numpy(data["mu"]).float().to(device)
         self.sigma = torch.from_numpy(data["sigma"]).float().to(device)
         self.mask = torch.from_numpy(data["mask"]).bool().to(device)
+        
+        current_k = self.A.shape[1]
+        if fixed_k is not None and fixed_k > current_k:
+            # Pad parameters
+            pad_size = fixed_k - current_k
+            self.A = torch.cat([self.A, torch.zeros(len(self.A), pad_size, device=device)], dim=1)
+            self.mu = torch.cat([self.mu, torch.zeros(len(self.mu), pad_size, device=device)], dim=1)
+            self.sigma = torch.cat([self.sigma, torch.ones(len(self.sigma), pad_size, device=device)], dim=1)
+            self.mask = torch.cat([self.mask, torch.zeros(len(self.mask), pad_size, dtype=torch.bool, device=device)], dim=1)
+            self.k_max = fixed_k
+        else:
+            self.k_max = current_k
+
         if "K_true" in data:
             self.K = torch.from_numpy(data["K_true"]).long().to(device)
         elif "K" in data:
@@ -157,6 +235,15 @@ class GaussianDatasetGPU(Dataset):
             self.mu_sim = torch.from_numpy(data["mu_sim"]).float().to(device)
             self.sigma_sim = torch.from_numpy(data["sigma_sim"]).float().to(device)
             self.mask_sim = torch.from_numpy(data["mask_sim"]).bool().to(device)
+            
+            # Pad Sim params if needed
+            current_k_sim = self.A_sim.shape[1]
+            if fixed_k is not None and fixed_k > current_k_sim:
+                pad_size = fixed_k - current_k_sim
+                self.A_sim = torch.cat([self.A_sim, torch.zeros(len(self.A_sim), pad_size, device=device)], dim=1)
+                self.mu_sim = torch.cat([self.mu_sim, torch.zeros(len(self.mu_sim), pad_size, device=device)], dim=1)
+                self.sigma_sim = torch.cat([self.sigma_sim, torch.ones(len(self.sigma_sim), pad_size, device=device)], dim=1)
+                self.mask_sim = torch.cat([self.mask_sim, torch.zeros(len(self.mask_sim), pad_size, dtype=torch.bool, device=device)], dim=1)
         else:
             # Fallback for old data or Stage 1 where Sim = Target
             self.A_sim = self.A

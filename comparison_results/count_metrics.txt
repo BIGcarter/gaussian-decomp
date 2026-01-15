@@ -1,0 +1,3 @@
+Component Count Estimation Metrics
+Model Accuracy: 0.9360, Bias: -0.0610, MAE: 0.0640
+CurveFit Accuracy: 0.9280, Bias: -0.0720, MAE: 0.0720

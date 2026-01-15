@@ -171,7 +171,7 @@ class TransformerEncoderLayer(nn.Module):
     ):
         src2 = self.norm1(src)
         q = k = self.with_pos_embed(src2, pos)
-        src2 = self.self_attn(q, k, value = src2, attn_mask = src_mask, key_padding_mask = src_key_padding_mask)[0]
+        src2 = self.self_attn(q, k, value = src2, attn_mask = src_mask, key_padding_mask = src_key_padding_mask, average_attn_weights=False)[0]
         src = src + self.dropout1(src2)
 
         src2 = self.norm2(src)
@@ -356,7 +356,7 @@ class DETRTransformer(nn.Module):
         dim_feedforward: int = 256,
         dropout: float = 0.1,
         activation: str = "relu",
-        normalize_before: bool = False,
+        normalize_before: bool = True,
         return_intermediate_dec: bool = False,
     ):
         super().__init__()
@@ -420,7 +420,7 @@ class GaussianDETR1D(nn.Module):
         d_model: int = 128,
         nhead: int = 4,
         num_encoder_layers: int = 4,
-        num_decoder_layers: int = 4,
+        num_decoder_layers: int = 6,
         dim_feedforward: int = 256,
         dropout: float = 0.1,
         K_max: int = 10,
@@ -558,7 +558,7 @@ class GaussianDETR1D(nn.Module):
 
         ###==========================================================
 
-
+        # self.backbone = torch.compile(self.backbone)
         feat = self.backbone(x)
         B, C_enc, L_enc = feat.shape
 

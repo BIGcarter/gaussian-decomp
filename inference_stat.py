@@ -35,7 +35,7 @@ def load_model(checkpoint_path: str, in_chs: int = 1, k_max: int = 6, device: to
         print("Snapshot not found, using current model.py")
         GaussianDETR1D_CLS = GaussianDETR1D
 
-    model = GaussianDETR1D_CLS(K_max=k_max, num_decoder_layers=6).to(device)
+    model = GaussianDETR1D_CLS(K_max=k_max, num_encoder_layers = 6, num_decoder_layers=6).to(device) # default 4,6
     
     checkpoint = torch.load(checkpoint_path, map_location=device)
     model.load_state_dict(checkpoint["model_state_dict"])
@@ -55,24 +55,20 @@ def load_model(checkpoint_path: str, in_chs: int = 1, k_max: int = 6, device: to
 def plot_kde_comparison(
     matched_preds: dict,
     matched_gts: dict,
-    save_dir: str = "inference_results"
+    save_dir: str = "inference_results",
+    hist_x_limits: dict = None
 ):
     """Plot KDE comparison for A, mu, sigma"""
+    import matplotlib.gridspec as gridspec
     Path(save_dir).mkdir(exist_ok=True)
     
     params = ['A', 'mu', 'sigma']
-    param_ranges = {
-        'A': (0.1, 1.0),
-        'mu': (0.0, 1.0),
-        'sigma': (0.0, 0.1) # Adjusted based on typical values
-    }
     
-    plt.figure(figsize=(18, 12))
+    # Increased height for the new row, use GridSpec for layout
+    fig = plt.figure(figsize=(18, 16))
+    gs = gridspec.GridSpec(3, 3, height_ratios=[3, 1, 3], figure=fig)
     
     for i, param in enumerate(params):
-        # --- Top Row: Scatter Plot ---
-        plt.subplot(2, 3, i+1)
-        
         preds = np.array(matched_preds[param])
         gts = np.array(matched_gts[param])
         
@@ -97,51 +93,93 @@ def plot_kde_comparison(
         median_res = np.median(residuals)
         nmad = 1.4826 * np.median(np.abs(residuals - median_res))
         
-        plt.hexbin(gts, preds, gridsize=50, cmap='Blues', mincnt=1, vmin=0, vmax=100)
+        # --- Top Row: Scatter Plot ---
+        ax1 = plt.subplot(gs[0, i])
+        ax1.hexbin(gts, preds, gridsize=50, cmap='Blues', mincnt=1, vmin=0, vmax=100)
         
         # Plot 1:1 line
         min_val = min(gts.min(), preds.min())
         max_val = max(gts.max(), preds.max())
-        plt.plot([min_val, max_val], [min_val, max_val], 'r--', alpha=0.8, linewidth=1.5)
+        ax1.plot([min_val, max_val], [min_val, max_val], 'r--', alpha=0.8, linewidth=1.5)
         
-        plt.xlabel(f'Ground Truth {param}')
-        plt.ylabel(f'Predicted {param}')
-        plt.title(f'{param}\nMAE: {mae:.2e}, Bias: {bias:.2e}\nScatter: {scatter:.2e}, NMAD: {nmad:.2e}')
+        ax1.set_ylabel(f'Predicted {param}')
+        ax1.set_title(f'{param}\nMAE: {mae:.2e}, Bias: {bias:.2e}\nScatter: {scatter:.2e}, NMAD: {nmad:.2e}')
+        ax1.grid(True, alpha=0.3)
+        ax1.set_xticklabels([]) # Hide x labels for top plot
         
+        # --- Middle Row: Residual Plot (New) ---
+        ax2 = plt.subplot(gs[1, i], sharex=ax1)
+        ax2.hexbin(gts, residuals, gridsize=50, cmap='Blues', mincnt=1, vmin=0, vmax=75)
+        ax2.axhline(0, color='r', linestyle='--', linewidth=1.0)
+        
+        # Make y-axis symmetric around 0
+        max_res = np.percentile(np.abs(residuals), 99.5) # Use 99.5% to avoid extreme outliers
+        if max_res == 0: max_res = 0.1
+        ax2.set_ylim([-max_res, max_res])
+        
+        ax2.set_ylabel('Pred - GT')
+        ax2.set_xlabel(f'Ground Truth {param}')
+        ax2.grid(True, alpha=0.3)
+
         # Adjust limits if needed
         if i==2:
-            plt.xlim([0,0.04])
-            plt.ylim([0,0.04])
+            ax1.set_xlim([0,0.04])
+            ax1.set_ylim([0,0.04])
+            # ax2 automatically shares xlim due to sharex
             
         # --- Bottom Row: Error Histogram (Absolute) ---
-        plt.subplot(2, 3, i+4)
+        ax3 = plt.subplot(gs[2, i])
     
-        diff = preds - gts
+        # Calculate diff based on user request (Absolute Percentage)
+        if param == 'A':
+            # Relative to 1 (percentage)
+            diff = np.abs(preds - gts) * 100
+            xlabel_text = f'{param} Absolute Error |Pred - GT| [%]'
+        elif param == 'mu':
+             # Relative to full length (percentage)
+            diff = np.abs(preds - gts) * 100
+            xlabel_text = f'{param} Absolute Error |Pred - GT| [% of Length]'
+        elif param == 'sigma':
+            # Relative to GT (percentage)
+            # Avoid division by zero just in case
+            safe_gts = gts.copy()
+            safe_gts[safe_gts == 0] = 1e-6
+            diff = np.abs((preds - gts) / safe_gts) * 100
+            xlabel_text = f'{param} Relative Absolute Error |(Pred - GT)/GT| [%]'
+        else:
+            diff = np.abs(preds - gts)
+            xlabel_text = f'{param} Absolute Error |Pred - GT|'
         
         # Calculate stats for histogram
         mean_diff = np.mean(diff)
         median_diff = np.median(diff)
-        p16 = np.percentile(diff, 16)
-        p84 = np.percentile(diff, 84)
+        p68 = np.percentile(diff, 68)
+        p95 = np.percentile(diff, 95)
         
-        # Determine range automatically or fix it?
-        # Let's use a symmetric range covering 99% of data
-        max_abs_diff = np.percentile(np.abs(diff), 99)
-        if max_abs_diff == 0: max_abs_diff = 0.1 # Fallback
+        # Determine range (Show full range)
+        max_val = np.max(diff)
+        if max_val == 0: max_val = 0.1 # Fallback
+        
+        # Apply custom X-axis limit if provided
+        hist_range = (0, max_val)
+        if hist_x_limits and param in hist_x_limits:
+             if hist_x_limits[param] is not None:
+                 hist_range = hist_x_limits[param]
+                 max_val = hist_range[1] # Update for bin calculation if needed or just display
         
         bins = 50
-        plt.hist(diff, bins=bins, range=(-max_abs_diff, max_abs_diff), color='skyblue', edgecolor='black', alpha=0.7)
+        ax3.hist(diff, bins=bins, range=hist_range, color='skyblue', edgecolor='black', alpha=0.7)
         
-        plt.axvline(0, color='r', linestyle='--', linewidth=1.5)
-        plt.axvline(mean_diff, color='orange', linestyle='-', linewidth=1.5, label=f'Mean: {mean_diff:.2e}')
-        plt.axvline(median_diff, color='green', linestyle='-', linewidth=1.5, label=f'Median: {median_diff:.2e}')
-        plt.axvspan(p16, p84, color='gray', alpha=0.2, label=f'1$\sigma$: [{p16:.2e}, {p84:.2e}]')
+        ax3.axvline(mean_diff, color='orange', linestyle='-', linewidth=1.5, label=f'Mean: {mean_diff:.2f}%')
+        ax3.axvline(median_diff, color='green', linestyle='-', linewidth=1.5, label=f'Median: {median_diff:.2f}%')
+        ax3.axvline(p68, color='purple', linestyle='--', linewidth=1.5, label=f'68%: {p68:.2f}%')
+        ax3.axvline(p95, color='red', linestyle='--', linewidth=1.5, label=f'95%: {p95:.2f}%')
         
-        plt.xlabel(f'{param} Error (Pred - GT)')
-        plt.ylabel('Count')
-        plt.title(f'{param} Error Distribution')
-        plt.legend(fontsize='small')
-        plt.grid(True, alpha=0.3)
+        ax3.set_xlabel(xlabel_text)
+        ax3.set_ylabel('Count')
+        ax3.set_title(f'{param} Absolute Error Distribution')
+        ax3.legend(fontsize='small')
+        ax3.grid(True, alpha=0.3)
         
     plt.tight_layout()
     save_path = f"{save_dir}/parameter_comparison_kde.png"
@@ -163,7 +201,7 @@ def plot_confusion_matrix(
         return
     
     # User requested 0-6 classes
-    valid_labels = [0, 1, 2, 3, 4, 5, 6,7,8,9,10]
+    valid_labels = [1, 2, 3, 4, 5, 6,7,8,9,10]
     
     cm = confusion_matrix(gt_counts, pred_counts, labels=valid_labels)
     
@@ -218,11 +256,12 @@ def match_predictions_to_gt(
     return matched_p_indices, matched_g_indices
 
 def run_inference(
-    model: GaussianDETR1D,
+    model: torch.nn.Module,
     test_loader: DataLoader,
     device: torch.device,
     plot_interval: int = 20,
-    save_dir: str = "inference_results"
+    save_dir: str = "inference_results",
+    hist_x_limits: dict = None
 ):
     """Run inference and perform statistical analysis"""
     model.eval()
@@ -267,8 +306,8 @@ def run_inference(
                 gt_count = len(gt_A)
                 gt_counts.append(gt_count)
                 
-                # 2. Get Predicted components (threshold > 0.5)
-                mask_pred = p_peak[i] > 0.5
+                # 2. Get Predicted components (threshold > 0.8)
+                mask_pred = p_peak[i] > 0.8
                 pred_A = A_pred[i][mask_pred].cpu().numpy()
                 pred_mu = mu_pred[i][mask_pred].cpu().numpy()
                 pred_sigma = sigma_pred[i][mask_pred].cpu().numpy()
@@ -297,7 +336,7 @@ def run_inference(
     
     # KDE Plots for Parameters
     if len(matched_preds_flat['A']) > 0:
-        plot_kde_comparison(matched_preds_flat, matched_gts_flat, save_dir)
+        plot_kde_comparison(matched_preds_flat, matched_gts_flat, save_dir, hist_x_limits=hist_x_limits)
     else:
         print("No matched components found for KDE plot.")
     
@@ -372,7 +411,15 @@ if __name__ == "__main__":
     
     print(f"Test set size: {len(test_set)}")
     
+    # Custom X-axis limits for histograms (A, mu, sigma)
+    # Set to None to use auto-scaling, or a tuple (min, max) to fix the range
+    hist_x_limits = {
+        'A': (0,30),      # e.g., (0, 50)
+        'mu': (0,2.5),     # e.g., (0, 20)
+        'sigma': (0, 70)   # e.g., (0, 100)
+    }
+
     # Run inference
-    run_inference(model, test_loader, device, plot_interval=4)
+    run_inference(model, test_loader, device, plot_interval=4, hist_x_limits=hist_x_limits)
 
 

@@ -40,11 +40,27 @@
     *   `d_model`: 128
     *   `nhead`: 4
     *   `num_encoder_layers`: 4
-    *   `num_decoder_layers`: 6 (train.py 默认值) / 4 (model.py 默认值)
+    *   `num_decoder_layers`: 6 
     *   `dim_feedforward`: 256
     *   `dropout`: 0.1
-*   **Encoder**: 处理主干网络特征以优化上下文信息。
-*   **Decoder**: 使用可学习的 `query_embed` 查询编码器输出。
+*   **Transformer Encoder**:
+    *   由 `num_encoder_layers` 个 `TransformerEncoderLayer` 堆叠而成。
+    *   **Encoder Layer 结构** (Post-Norm 默认配置):
+        1.  **Self-Attention**: Multi-Head Attention，Query=Key=Value=Src (加入位置编码)。
+        2.  **Add & Norm**: 残差连接后接 LayerNorm。
+        3.  **Feed Forward**: Linear -> Activation (ReLU) -> Dropout -> Linear。
+        4.  **Add & Norm**: 残差连接后接 LayerNorm。
+    *   **作用**: 处理主干网络输出的特征，利用 Self-Attention 聚合全局上下文信息。
+*   **Transformer Decoder**:
+    *   由 `num_decoder_layers` 个 `TransformerDecoderLayer` 堆叠而成。
+    *   使用可学习的 `query_embed` 作为初始输入。
+    *   **Decoder Layer 结构** (Post-Norm 默认配置):
+        1.  **Self-Attention**: Multi-Head Attention，Query=Key=Slot (加入 Query Pos Embedding)。促进 Slot 之间的交互与协作 (隐式 NMS)。
+        2.  **Add & Norm**: 残差连接后接 LayerNorm。
+        3.  **Cross-Attention**: Multi-Head Attention，Query=Slot (加入 Query Pos Embedding)，Key=Value=Encoder Output (加入 Pos Embedding)。让 Slot 关注编码器输出的特征图。
+        4.  **Add & Norm**: 残差连接后接 LayerNorm。
+        5.  **Feed Forward**: Linear -> Activation (ReLU) -> Dropout -> Linear。
+        6.  **Add & Norm**: 残差连接后接 LayerNorm。
     *   **Queries**: `K_max` 个可学习的嵌入 (代表潜在的高斯分量)。
 
 ### 4. 预测头 (Prediction Heads)

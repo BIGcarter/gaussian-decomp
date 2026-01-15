@@ -690,13 +690,13 @@ if __name__ == "__main__":
     if args.stage == "stage1":
         print(f"Generating Stage 1 data... ({args.num_sample} samples)")
         config_stage1 = {
-            "A_min": 0.1,
+            "A_min": 0.01,
             "A_max": 1.0,
             "mu_k": 1,
             "sep_k": 3,
             "edge_k": 5,
-            "sigma_min": 5.0 / 2.355,
-            "sigma_max": 40.0 / 2.355,
+            "sigma_min": 2.0 / 2.355,
+            "sigma_max": 5.0 / 2.355,
             "minsnr_min": 3.0,
             "minsnr_max": 10.0,
         }
@@ -705,7 +705,7 @@ if __name__ == "__main__":
             num_sample=args.num_sample,
             n_chan=512,
             k_max=9,
-            seed=5661412,
+            seed=392182,
             data_config = config_stage1,
         )
         
@@ -715,11 +715,11 @@ if __name__ == "__main__":
         config = {
             "A_min": 0.1,
             "A_max": 1.0,
-            "sigma_min": 5.0 / 2.355, # in channel unit
+            "sigma_min": 2.0 / 2.355, # in channel unit
             "sigma_max": 40.0 / 2.355, # in channel unit
             "edge_k": 10, 
             "r_min": 0.2,
-            "minsnr_min": 4.0,
+            "minsnr_min": 3.0,
             "minsnr_max": 10.0,
             "delta_bic_accept": 10.0,  # BIC config below
             "n_restart_fit": 5,

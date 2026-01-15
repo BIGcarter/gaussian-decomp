@@ -216,7 +216,7 @@ class GaussianDecompLoss(nn.Module):
 
         loss_dict = {
             "loss_cls": loss_cls * self.lambda_cls,
-            "loss_reg": loss_reg,
+            "loss_reg": loss_reg * self.lambda_reg,
             "loss_A": loss_A * self.lambda_A,
             "loss_mu": loss_mu * self.lambda_mu,
             "loss_sigma": loss_sigma * self.lambda_sigma,
@@ -227,7 +227,7 @@ class GaussianDecompLoss(nn.Module):
 
         loss = (
             loss_cls * self.lambda_cls 
-            + loss_reg 
+            + loss_reg * self.lambda_reg
             + loss_recons * self.lambda_recons
             + loss_sparsity * self.lambda_sparsity
             + loss_entropy * self.lambda_entropy

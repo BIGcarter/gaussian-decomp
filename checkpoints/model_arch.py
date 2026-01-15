@@ -356,7 +356,7 @@ class DETRTransformer(nn.Module):
         dim_feedforward: int = 256,
         dropout: float = 0.1,
         activation: str = "relu",
-        normalize_before: bool = False,
+        normalize_before: bool = True,
         return_intermediate_dec: bool = False,
     ):
         super().__init__()
@@ -420,7 +420,7 @@ class GaussianDETR1D(nn.Module):
         d_model: int = 128,
         nhead: int = 4,
         num_encoder_layers: int = 4,
-        num_decoder_layers: int = 4,
+        num_decoder_layers: int = 6,
         dim_feedforward: int = 256,
         dropout: float = 0.1,
         K_max: int = 10,
@@ -447,18 +447,19 @@ class GaussianDETR1D(nn.Module):
         )
 
         # downsampling1: 64xL -> 128xL/2
-        # exp: no downsampling, set strude =`1, but dilation = 2`
         
-        # self.down1 = nn.Sequential(
-        #     nn.Conv1d(64, 128, kernel_size = 3, stride = 2, padding = 1, bias = False),
-        #     nn.GroupNorm(32, 128),
-        #     nn.ReLU(inplace=True),
-        # )
         self.down1 = nn.Sequential(
-            nn.Conv1d(64, 128, kernel_size = 3, stride = 1, dilation = 2, padding = 1, bias = True),
+            nn.Conv1d(64, 128, kernel_size = 3, stride = 2, padding = 1, bias = False),
             nn.GroupNorm(32, 128),
             nn.ReLU(inplace=True),
         )
+
+        ## exp: no downsampling, set strude =`1, but dilation = 2`
+        # self.down1 = nn.Sequential(
+        #     nn.Conv1d(64, 128, kernel_size = 3, stride = 1, dilation = 2, padding = 1, bias = True),
+        #     nn.GroupNorm(32, 128),
+        #     nn.ReLU(inplace=True),
+        # )
 
         # stage 2: no downsampling, 128xL/2 -> 128xL/2
         self.stage2 = nn.Sequential(
@@ -468,17 +469,18 @@ class GaussianDETR1D(nn.Module):
         )
 
         # downsampling2: 128*L/2 -> 128*L/4
-        # exp: no downsampling, set strude =`1, but dilation = 4
-        # self.down2 = nn.Sequential(
-        #     nn.Conv1d(128, 128, kernel_size = 3, stride = 2, padding = 1, bias = False),
-        #     nn.GroupNorm(32, 128),
-        #     nn.ReLU(inplace=True),
-        # )
         self.down2 = nn.Sequential(
-            nn.Conv1d(128, 128, kernel_size = 3, stride = 1, dilation = 4, padding = 1, bias = True),
+            nn.Conv1d(128, 128, kernel_size = 3, stride = 2, padding = 1, bias = False),
             nn.GroupNorm(32, 128),
             nn.ReLU(inplace=True),
         )
+
+        ## exp: no downsampling, set strude =`1, but dilation = 4
+        # self.down2 = nn.Sequential(
+        #     nn.Conv1d(128, 128, kernel_size = 3, stride = 1, dilation = 4, padding = 1, bias = True),
+        #     nn.GroupNorm(32, 128),
+        #     nn.ReLU(inplace=True),
+        # )
 
 
         # stage 3: no downsampling, 128*L/4 -> 128*L/4
@@ -540,12 +542,13 @@ class GaussianDETR1D(nn.Module):
         ### Organizing Input features 
         ###==========================================================
         # add CoordConv and SigmaConv feature channels
-        grid = torch.linspace(0, 1, L, device=x.device, dtype=x.dtype)
-        grid = grid.view(1, 1, L).expand(B, 1, L)
-        sigma_grid = grid**2
 
         # 1. baseline
         # do nothing
+
+        grid = torch.linspace(0, 1, L, device=x.device, dtype=x.dtype)
+        grid = grid.view(1, 1, L).expand(B, 1, L)
+        sigma_grid = grid**2
         
         # 2. CoordConv
         # x = torch.cat([x, grid], dim=1)
@@ -555,7 +558,7 @@ class GaussianDETR1D(nn.Module):
 
         ###==========================================================
 
-
+        # self.backbone = torch.compile(self.backbone)
         feat = self.backbone(x)
         B, C_enc, L_enc = feat.shape
 
